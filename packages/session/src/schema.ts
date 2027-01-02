@@ -73,6 +73,25 @@ export interface ThinkingContentPart {
   readonly signature?: string;
 }
 
+/** Provider replay metadata kept separate from visible thinking and message content. */
+export interface ResponsesReasoningItem {
+  readonly encryptedContent: string;
+  readonly summary: readonly string[];
+  readonly outputIndex: number;
+  readonly id?: string;
+}
+
+export type ResponsesOutputSlot =
+  | { readonly type: "message"; readonly textLength: number }
+  | { readonly type: "function_call"; readonly callId: string }
+  | { readonly type: "reasoning"; readonly outputIndex: number };
+
+export interface ResponsesReasoningState {
+  readonly scope: string;
+  readonly items: readonly ResponsesReasoningItem[];
+  readonly outputOrder?: readonly ResponsesOutputSlot[];
+}
+
 /**
  * Structured tool invocation record.
  */
@@ -170,6 +189,8 @@ export interface MessageEntry extends SessionEntryBase {
   readonly content: readonly MessageContentPart[];
   /** IDs consumed together by this user message, for idempotent queue replay. */
   readonly queuedTurnIds?: readonly string[];
+  /** Assistant-only. Omit from transcripts, summaries and display events. */
+  readonly responsesReasoning?: ResponsesReasoningState;
   readonly toolCalls?: readonly ToolCallRecord[];
   readonly toolCallId?: string;
   readonly toolName?: string;
@@ -452,6 +473,29 @@ function isOptionalBoolean(value: unknown): value is boolean | undefined {
   return value === undefined || typeof value === "boolean";
 }
 
+function isOutputSlot(value: unknown): value is ResponsesOutputSlot {
+  if (!isPlainObject(value)) return false;
+  switch (value.type) {
+    case "message": return isNonNegativeNumber(value.textLength) && Number.isSafeInteger(value.textLength);
+    case "function_call": return isNonEmptyString(value.callId);
+    case "reasoning": return isNonNegativeNumber(value.outputIndex) && Number.isSafeInteger(value.outputIndex);
+    default: return false;
+  }
+}
+
+function isResponsesReasoningState(value: unknown): value is ResponsesReasoningState {
+  if (!isPlainObject(value) || !isNonEmptyString(value.scope) || !value.scope.trim()) return false;
+  if (value.outputOrder !== undefined &&
+      (!Array.isArray(value.outputOrder) || !value.outputOrder.every(isOutputSlot))) return false;
+  return Array.isArray(value.items) && value.items.length > 0 && value.items.every((item: unknown) =>
+    isPlainObject(item) &&
+    isNonEmptyString(item.encryptedContent) && item.encryptedContent.trim().length > 0 &&
+    isNonNegativeNumber(item.outputIndex) && Number.isSafeInteger(item.outputIndex) &&
+    isOptionalString(item.id) &&
+    Array.isArray(item.summary) && item.summary.every((text: unknown) => typeof text === "string"),
+  );
+}
+
 function isToolCallRecord(value: unknown): value is ToolCallRecord {
   if (!isPlainObject(value)) {
     return false;
@@ -626,6 +670,10 @@ export function validateSessionEntry(value: unknown): SessionEntry {
       const content = value["content"];
       if (!Array.isArray(content) || !content.every((p) => isMessageContentPart(p))) {
         throw new SessionSchemaError("Message entry has invalid content array.");
+      }
+      if (value.responsesReasoning !== undefined &&
+          (role !== "assistant" || !isResponsesReasoningState(value.responsesReasoning))) {
+        throw new SessionSchemaError("Message entry has invalid assistant replay metadata.");
       }
       const toolCalls = value["toolCalls"];
       if (

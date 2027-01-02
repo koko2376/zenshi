@@ -3,9 +3,10 @@ import type { ModelEndpointConfig, RoutingGroupConfig, RoutingPoolConfig, Routin
 export function delegationDefault(routing: RoutingPoolConfig, role: "subagent" | "worker"): string {
   const value = role === "subagent" ? routing.defaultSubagentModel : routing.defaultSwarmModel;
   if (value) return value;
-  const legacy = routing.delegationEndpointId;
-  if (!legacy) return "inherit";
-  return /^(group|model)\//.test(legacy) ? legacy : `model/${legacy}`;
+  const legacy = routing.delegationEndpointId?.trim();
+  if (!legacy || legacy === "inherit") return "inherit";
+  return /^(group|model|auto)\//i.test(legacy) || routing.groups.some((group) => group.id === legacy)
+    ? legacy : `model/${legacy}`;
 }
 
 export function eligibleGroups(

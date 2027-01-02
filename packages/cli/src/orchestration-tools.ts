@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { ReasoningEffort } from "@zenshi/ai";
+import type { ReasoningEffort, SmartRouter } from "@zenshi/ai";
 import {
   composeToolGuards,
   contextStatusTool,
@@ -20,6 +20,7 @@ import {
   type ZenshiAgentOptions,
 } from "@zenshi/core";
 import { SessionStore, validateSessionEntry } from "@zenshi/session";
+import { delegationModels, presentSwarmResult, readDelegationSelection, type DelegationRole, type DelegationSelection } from "./delegation-models.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -71,17 +72,7 @@ export interface SubagentTelemetrySnapshot {
   readonly transcript?: readonly SubagentTranscriptItem[];
 }
 
-export type SubagentModelResolutionResult =
-  | {
-      readonly ok: true;
-      readonly executionModel: string;
-      readonly resolvedEndpointId?: string;
-      readonly resolvedModel?: string;
-    }
-  | {
-      readonly ok: false;
-      readonly error: string;
-    };
+export type { SubagentModelResolutionResult } from "./delegation-models.js";
 
 export interface StructuredQuestionSpec {
   readonly id: string;
@@ -235,14 +226,11 @@ export interface OrchestrationToolsetOptions {
   readonly getModel: () => string;
   readonly getSubagentModel?: () => string | undefined;
   readonly getSwarmModel?: () => string | undefined;
+  readonly getPromptWorkerSelection?: () => DelegationSelection | undefined;
   readonly getReasoningEffort?: () => ReasoningEffort | undefined;
   readonly getSubagentReasoningEffort?: () => ReasoningEffort | undefined;
-  /**
-   * Validate explicit and configured subagent routes before starting a child.
-   * Returning `{ ok: false, error }`
-   * rejects the call immediately before spawning a child agent.
-   */
-  readonly resolveSubagentModel?: (rawModel: string) => SubagentModelResolutionResult;
+  /** Resolve against current settings, including router replacements during a session. */
+  readonly getRouter?: () => SmartRouter | undefined;
   readonly maxConcurrentWorkers?: number;
   readonly streamFn: StreamGeneratorFn;
   readonly searchTools: readonly CoreTool[];
@@ -638,12 +626,44 @@ export function createOrchestrationToolset(
     },
   };
 
+  const catalog = (role: DelegationRole) => delegationModels(options.getRouter?.(), role);
+  const present = (kind: string, text: string) =>
+    presentSwarmResult(kind, text, options.getRouter?.(), options.getModel(), options.getSwarmModel?.());
+  // A custom stream can inherit its host's model without an endpoint catalog.
+  const hasCatalog = () => Boolean(options.getRouter?.()?.listEndpoints().length);
+  const modelFields = {
+    provider: { type: "string", description: "Provider display name. Use with model to pin a provider." },
+    model: {
+      type: "string",
+      description: "Model name, provider/model, provider的model, endpoint ID, model/<id>, group/<id> or auto/<model>. Omit to inherit.",
+    },
+  } as const;
+  const allModels = { type: "boolean", description: "List all matching routes instead of the first 50." } as const;
+  const effortField = {
+    type: "string",
+    description: "Optional reasoning effort: none/low/medium/high/xhigh/max (关闭/低/中/高/超高/最大).",
+  } as const;
+  const listSubagentModelsTool: CoreTool = {
+    schema: {
+      name: "list_subagent_models",
+      description: "List currently eligible subagent providers, model references and reasoning efforts. Filter by provider or model. Ask the user if multiple routes match.",
+      parameters: { type: "object", properties: { ...modelFields, all: allModels }, additionalProperties: false },
+    },
+    isReadOnly: true,
+    concurrency: "parallel",
+    async execute(args) {
+      const selection = readDelegationSelection(args, options.getRouter?.());
+      if ("error" in selection) return { isError: true, content: selection.error };
+      return catalog("subagent").list(selection, options.getSubagentModel?.() || options.getModel(), args["all"] === true);
+    },
+  };
+
   // 2. invoke_subagent (parallel-capable!)
   const invokeSubagentTool: CoreTool = {
     schema: {
       name: "invoke_subagent",
       description:
-        "Spawn an isolated subagent ('explore', 'worker', 'verifier', or custom defined type) in parallel without bloating main context.",
+        "Spawn an isolated subagent ('explore', 'worker', 'verifier', or custom type). Check user-specified routes with list_subagent_models. Ask if ambiguous or unavailable.",
       parameters: {
         type: "object",
         properties: {
@@ -659,16 +679,8 @@ export function createOrchestrationToolset(
             type: "string",
             description: "Clear self-contained task brief and expected output format.",
           },
-          model: {
-            type: "string",
-            description:
-              "Optional model or routing group override (defaults to parent model). Accepted formats: routing group ID (e.g. 'group/coding'), endpoint ID, 'model/<endpoint.id>', or 'auto/<model>'.",
-          },
-          reasoningEffort: {
-            type: "string",
-            enum: ["none", "low", "medium", "high", "xhigh", "max"],
-            description: "Optional reasoning effort override for this subagent.",
-          },
+          ...modelFields,
+          reasoningEffort: effortField,
         },
         required: ["typeName", "role", "prompt"],
         additionalProperties: false,
@@ -680,17 +692,12 @@ export function createOrchestrationToolset(
         typeof args["typeName"] === "string" ? args["typeName"].trim().toLowerCase() : "explore";
       const role = typeof args["role"] === "string" ? args["role"].trim() : typeName;
       const promptText = typeof args["prompt"] === "string" ? args["prompt"].trim() : "";
-      const explicitModelArg =
-        typeof args["model"] === "string" && args["model"].trim().length > 0
-          ? args["model"].trim()
-          : undefined;
-      const requestedModel =
-        explicitModelArg ?? (options.getSubagentModel?.() || options.getModel());
-      const rawEffort = typeof args["reasoningEffort"] === "string" ? args["reasoningEffort"].trim() : "";
-      const validEfforts = new Set<ReasoningEffort>(["none", "low", "medium", "high", "xhigh", "max"]);
-      const requestedEffort: ReasoningEffort | undefined = validEfforts.has(rawEffort as ReasoningEffort)
-        ? (rawEffort as ReasoningEffort)
-        : (options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.());
+      const selection = readDelegationSelection(args, options.getRouter?.());
+      if ("error" in selection) return { isError: true, content: selection.error };
+      if (selection.provider && !selection.model) return { isError: true, content: "Supply model with provider." };
+      const override = selection.model ?? options.getSubagentModel?.();
+      const requestedModel = override || options.getModel();
+      const requestedEffort = selection.reasoningEffort ?? options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.();
 
       if (!promptText) {
         return { content: "Subagent 'prompt' must be non-empty.", isError: true };
@@ -699,12 +706,12 @@ export function createOrchestrationToolset(
       let executionModel = requestedModel;
       let resolvedEndpointId: string | undefined;
       let resolvedModel: string | undefined;
-      if ((explicitModelArg || options.getSubagentModel?.()) && options.resolveSubagentModel) {
-        const resolution = options.resolveSubagentModel(requestedModel);
+      if (override || hasCatalog()) {
+        const resolution = catalog("subagent").resolve(requestedModel, selection.provider);
         if (!resolution.ok) {
           return { content: resolution.error, isError: true };
         }
-        executionModel = resolution.executionModel;
+        executionModel = !override && requestedModel.startsWith("model/") ? requestedModel : resolution.executionModel;
         resolvedEndpointId = resolution.resolvedEndpointId;
         resolvedModel = resolution.resolvedModel;
       }
@@ -1341,7 +1348,17 @@ export function createOrchestrationToolset(
             const enqueued = enqueuedWorkers.get(wctx.name);
             const workerSubId = enqueued?.id ?? `swarm_${wctx.name}_${Date.now().toString(36)}`;
             const startedAt = enqueued?.startedAt ?? Date.now();
-            const workerModel = resolveWorkerModel(wctx.model);
+            // A worker may have waited for a slot or resumed after its route was paused.
+            const requested = resolveWorkerModel(wctx.model);
+            const route = hasCatalog() || requested !== options.getModel() || options.getSwarmModel?.()
+              ? catalog("worker").resolve(requested) : undefined;
+            if (route && !route.ok) {
+              finishSkipped(wctx.name);
+              throw Object.assign(new Error("Worker route is unavailable. Check swarm action=models before retrying."), {
+                code: "SWARM_ROUTE_UNAVAILABLE",
+              });
+            }
+            const workerModel = route?.executionModel ?? requested;
             const workerEffort =
               wctx.reasoningEffort ??
               options.getSubagentReasoningEffort?.() ??
@@ -1354,6 +1371,8 @@ export function createOrchestrationToolset(
                 timestamp: startedAt,
               },
             ];
+            let actualWorkerModel: string | undefined;
+            let workerEndpointId: string | undefined;
             const emitWorkerSubagent = (
               status: SubagentTelemetrySnapshot["status"],
               summary: string,
@@ -1366,7 +1385,9 @@ export function createOrchestrationToolset(
                 name: `@${wctx.name}`,
                 role: `Swarm Worker (@${wctx.name})`,
                 status,
-                model: workerModel,
+                model: actualWorkerModel ?? workerModel,
+                requestedModel: workerModel,
+                ...(workerEndpointId ? { resolvedEndpointId: workerEndpointId } : {}),
                 tokenUsage: usage,
                 startedAt,
                 ...(completedAt !== undefined ? { completedAt } : {}),
@@ -1413,6 +1434,11 @@ export function createOrchestrationToolset(
             let turnSeq = 1;
             let workerError: string | undefined;
             const unsubWorker = workerAgent.subscribe((ev) => {
+              if (ev.type === "route_selected") {
+                workerEndpointId = ev.route.nodeId;
+                actualWorkerModel = ev.route.model;
+                return;
+              }
               if (ev.type === "error") workerError = ev.error.message;
               if (ev.type === "turn_start") {
                 activeAstIdx = -1;
@@ -1542,6 +1568,44 @@ export function createOrchestrationToolset(
     schema,
     concurrency: "sequential",
     async execute(args, ctx): Promise<ToolResult> {
+      if (ctx.signal?.aborted) return { isError: true, content: "Swarm action cancelled." };
+      const action = schema.name === "swarm" && typeof args["action"] === "string" ? args["action"].trim() : undefined;
+      if (action === "models" || action === "add" || action === "model" || action === "continue") {
+        const selection = readDelegationSelection(args, options.getRouter?.());
+        if ("error" in selection) return { isError: true, content: selection.error };
+        const target = typeof args["name"] === "string" ? args["name"].trim().toLowerCase() : "";
+        const role = (action === "models" || action === "model") && (target === "coordinator" || (action === "model" && !target))
+          ? "coordinator" : "worker";
+        const routes = catalog(role);
+        if (action === "models") {
+          return routes.list(selection, options.getSwarmModel?.() || options.getModel(), args["all"] === true);
+        }
+        // Some callers populate every optional field. Forward only meaningful overrides.
+        args = { ...args };
+        delete args["provider"];
+        delete args["model"];
+        delete args["reasoningEffort"];
+        if (args["n"] === 0 || args["n"] === 1) delete args["n"];
+        if (args["tasks"] == null || args["tasks"] === "" || (Array.isArray(args["tasks"]) && !args["tasks"].length)) delete args["tasks"];
+        if (action === "continue" && (!target || target === "all" || target === "coordinator" ||
+            typeof args["brief"] !== "string" || !args["brief"].trim() || args["tasks"] !== undefined || args["n"] != null)) {
+          return { isError: true, content: "Use 'continue' with one member name and a new brief." };
+        }
+        const prompt = action === "add" ? options.getPromptWorkerSelection?.() : undefined;
+        const model = !selection.model || selection.model === "inherit" || selection.model === "default"
+          ? prompt?.model : selection.model;
+        if (selection.provider && !model) return { isError: true, content: "Supply model with provider." };
+        const requested = model ?? (action === "add"
+          ? options.getSwarmModel?.() || (hasCatalog() ? options.getModel() : undefined) : undefined);
+        if (requested) {
+          const resolved = routes.resolve(requested, selection.provider);
+          if (!resolved.ok) return { isError: true, content: resolved.error };
+          // Keep the dynamic default source on the roster when the worker inherits settings.
+          if (model) args["model"] = resolved.executionModel;
+        }
+        const effort = selection.reasoningEffort ?? prompt?.reasoningEffort;
+        if (effort) args["reasoningEffort"] = effort;
+      }
       const initialized = await ensureSwarmInitialized(ctx.cwd);
       if (!initialized) {
         return {
@@ -1556,25 +1620,24 @@ export function createOrchestrationToolset(
         return { content: `Swarm tool "${schema.name}" not found.`, isError: true };
       }
       if (ctx.signal?.aborted) return { isError: true, content: "Swarm action cancelled." };
-      if (schema.name !== "swarm" || args["action"] !== "models") {
-        await initialized.runtime.setCoordinatorState?.("working");
-      }
+      if (action !== "continue") await initialized.runtime.setCoordinatorState?.("working");
       const res = await impl.execute(args, {
         cwd: ctx.cwd,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
-      if (!res.isError && (schema.name !== "swarm" || args["action"] !== "models")) {
+      if (!res.isError) {
+        if (action === "continue") await initialized.runtime.setCoordinatorState?.("working");
         coordinatorRuntime = initialized.runtime;
       }
       initialized.notify();
-      return { content: res.content, isError: res.isError };
+      return { content: res.isError ? res.content : present(action ?? schema.name, res.content), isError: res.isError };
     },
   });
 
   const swarmToolProxy = makeLazySwarmTool({
     name: "swarm",
     description:
-      "Add isolated workers, queue ready tasks for a member/group, or continue one worker in its current context and workspace after it finishes. Status includes pending work. Kill retires a worker and can merge its worktree.",
+      "Add workers, queue tasks for a member/group or continue one worker with a new brief. Check user choices with models, then pass overrides on add/model/continue. Ask if ambiguous or unavailable. Otherwise omit model and effort. Report provider · model to users. Kill can merge a worktree.",
     parameters: {
       type: "object",
       properties: {
@@ -1583,19 +1646,16 @@ export function createOrchestrationToolset(
           enum: ["status", "models", "add", "continue", "queue", "model", "kill", "title"],
           description: "Swarm lifecycle action.",
         },
-        name: { type: "string", description: "Worker name, or group name for queue/model/kill." },
+        name: { type: "string", description: "Worker or group. For model, 'all' changes workers only; omit for coordinator." },
         brief: { type: "string", description: "Assignment for add/continue, or optional shared instructions for queue." },
         workspace: {
           type: "string",
           enum: ["inherit", "share", "branch"],
           description: "Workspace isolation ('share' uses git worktree, 'branch' uses local clone).",
         },
-        model: { type: "string", description: "Optional model override." },
-        reasoningEffort: {
-          type: "string",
-          enum: ["none", "low", "medium", "high", "xhigh", "max"],
-          description: "Optional reasoning effort override for added worker(s) (does not change model).",
-        },
+        ...modelFields,
+        all: allModels,
+        reasoningEffort: effortField,
         n: { type: "integer", description: "Number of homogeneous workers to spawn." },
         tasks: {
           type: "array",
@@ -1670,6 +1730,7 @@ export function createOrchestrationToolset(
 
   const tools: CoreTool[] = [
     defineSubagentTool,
+    listSubagentModelsTool,
     invokeSubagentTool,
     askQuestionTool,
     manageBackgroundTaskTool,
@@ -2005,9 +2066,16 @@ export function createOrchestrationToolset(
       for (const runtime of swarmRuntimes) runtime.setMaxConcurrentWorkers(limit);
     },
     updateMemberModels: async (updates) => {
+      const validated = updates.map((update) => {
+        if (update.model == null) return update;
+        const role = update.name.trim().toLowerCase() === "coordinator" ? "coordinator" : "worker";
+        const route = catalog(role).resolve(update.model);
+        if (!route.ok) throw new Error(route.error);
+        return { ...update, model: route.executionModel };
+      });
       const entry = await ensureSwarmInitialized(options.cwd);
       if (!entry) throw new Error(lastSwarmBundleError || "Swarm unavailable.");
-      await entry.runtime.updateMemberModels(updates);
+      await entry.runtime.updateMemberModels(validated);
     },
     bootstrapSwarmGoal: async (goal, workDir = options.cwd) => {
       const initialized = await ensureSwarmInitialized(workDir);
@@ -2030,7 +2098,7 @@ export function createOrchestrationToolset(
       const statusRes = swarmImpl
         ? await swarmImpl.execute({ action: "status" }, { cwd: workDir })
         : { content: `Initialized Swarm for: ${cleanTitle}` };
-      return { ok: true, summary: statusRes.content };
+      return { ok: true, summary: present("status", statusRes.content) };
     },
     coordinatorRoute: async () => coordinatorRuntime?.getCoordinatorModel(),
     isCoordinating: () => coordinatorRuntime !== undefined,
@@ -2047,7 +2115,7 @@ export function createOrchestrationToolset(
         return "Swarm tool is not registered.";
       }
       const res = await swarmImpl.execute({ action: "status" }, { cwd: workDir });
-      return res.content;
+      return present("status", res.content);
     },
     pauseSwarmWorkers: async () => {
       // Close live dispatch before the parent abort releases a worker slot.

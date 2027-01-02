@@ -36,6 +36,9 @@ export {
   type ProtocolDialect,
   type ReasoningEffort,
   type RouteSelectedEvent,
+  type ResponsesReasoningItem,
+  type ResponsesReasoningState,
+  type ResponsesOutputSlot,
   type StopReason,
   type StreamErrorInfo,
   type StreamEvent,
@@ -55,6 +58,7 @@ export {
   type UsageEvent,
 } from "./ir.js";
 
+export { mergeResponsesReasoning, responsesScope } from "./responses-reasoning.js";
 export { COMPACTION_DEADLINE_MS, compactionFirstResponseMs } from "./compaction.js";
 
 // Zero-dep SSE Parser & Encoder
@@ -200,6 +204,7 @@ export {
 export {
   clampMaxTokensToContextWindow,
   inferModelCapabilities,
+  resolveWireEffort,
   isProviderContextOverflowError,
   lookupCatalogContextWindow,
   resolveGemini25ThinkingBudget,

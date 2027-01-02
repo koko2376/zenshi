@@ -6,6 +6,8 @@
  * resilient tool-argument JSON recovery.
  */
 
+import { mergeResponsesReasoning } from "./responses-reasoning.js";
+
 export type ProtocolDialect =
   | "openai-chat"
   | "openai-responses"
@@ -80,7 +82,28 @@ export type ContentPart =
   | ToolCallPart
   | ToolResultPart;
 
+export interface ResponsesReasoningItem {
+  readonly encryptedContent: string;
+  readonly summary: readonly string[];
+  readonly outputIndex: number;
+  /** Used locally for matching duplicate streamed and final items. */
+  readonly id?: string;
+}
+
+export type ResponsesOutputSlot =
+  | { readonly type: "message"; readonly textLength: number }
+  | { readonly type: "function_call"; readonly callId: string }
+  | { readonly type: "reasoning"; readonly outputIndex: number };
+
+export interface ResponsesReasoningState {
+  readonly scope: string;
+  readonly items: readonly ResponsesReasoningItem[];
+  readonly outputOrder?: readonly ResponsesOutputSlot[];
+}
+
 export interface Message {
+  /** Private protocol state, excluded from text, summaries and provider-independent hooks. */
+  readonly responsesReasoning?: ResponsesReasoningState;
   readonly role: MessageRole;
   readonly content: readonly ContentPart[];
   readonly name?: string;
@@ -215,12 +238,14 @@ export interface RouteSelectedEvent {
 
 export interface TextDeltaEvent {
   readonly type: "text_delta";
+  readonly outputIndex?: number;
   readonly text: string;
   readonly thoughtSignature?: string;
 }
 
 export interface ThinkingDeltaEvent {
   readonly type: "thinking_delta";
+  readonly outputIndex?: number;
   readonly thinking: string;
   readonly signature?: string;
 }
@@ -279,6 +304,7 @@ export type StreamEvent =
   | RouteSelectedEvent
   | TextDeltaEvent
   | ThinkingDeltaEvent
+  | { readonly type: "responses_reasoning"; readonly state: ResponsesReasoningState }
   | ToolCallStartEvent
   | ToolCallDeltaEvent
   | ToolCallEndEvent
@@ -638,6 +664,7 @@ export async function collectStreamResponse(
   const textParts: string[] = [];
   const thinkingParts: string[] = [];
   const signatureParts: string[] = [];
+  let responsesReasoning: ResponsesReasoningState | undefined;
   const toolCalls: ToolCallPart[] = [];
   const activeToolCalls = new Map<string, { name: string; chunks: string[] }>();
 
@@ -659,6 +686,7 @@ export async function collectStreamResponse(
         textParts.length = 0;
         thinkingParts.length = 0;
         signatureParts.length = 0;
+        responsesReasoning = undefined;
         toolCalls.length = 0;
         activeToolCalls.clear();
         usage = EMPTY_USAGE;
@@ -667,6 +695,10 @@ export async function collectStreamResponse(
       }
       case "text_delta": {
         textParts.push(event.text);
+        break;
+      }
+      case "responses_reasoning": {
+        responsesReasoning = mergeResponsesReasoning(responsesReasoning, event.state);
         break;
       }
       case "thinking_delta": {
@@ -764,7 +796,9 @@ export async function collectStreamResponse(
     ...(responseId !== undefined ? { responseId } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(route !== undefined ? { route } : {}),
-    message: { role: "assistant", content },
+    message: { role: "assistant", content,
+      ...(responsesReasoning && !error && stopReason !== "cancelled" && stopReason !== "error" ? { responsesReasoning } : {}),
+    },
     text,
     thinking,
     ...(thinkingSignature !== undefined ? { thinkingSignature } : {}),

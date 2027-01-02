@@ -1194,35 +1194,43 @@ export async function* restoreStreamEvents(
   const textRestorer = masker.createStreamRestorer();
   const thinkingRestorer = masker.createStreamRestorer();
   const toolRestorers = new Map<string, StreamRestorer>();
+  let textIndex: number | undefined;
+  let thinkingIndex: number | undefined;
 
   for await (const event of events) {
     switch (event.type) {
       case "text_delta": {
+        if (textIndex !== event.outputIndex) {
+          const tail = textRestorer.flush();
+          if (tail) yield { type: "text_delta", text: tail, outputIndex: textIndex };
+          textIndex = event.outputIndex;
+        }
         const restored = textRestorer.push(event.text);
         if (restored.length > 0) {
-          yield { type: "text_delta", text: restored };
+          yield { ...event, text: restored };
         }
         break;
       }
       case "thinking_delta": {
+        if (thinkingIndex !== event.outputIndex) {
+          const tail = thinkingRestorer.flush();
+          if (tail) yield { type: "thinking_delta", thinking: tail, outputIndex: thinkingIndex };
+          thinkingIndex = event.outputIndex;
+        }
         const restored = thinkingRestorer.push(event.thinking);
         if (restored.length > 0 || event.signature !== undefined) {
-          yield {
-            type: "thinking_delta",
-            thinking: restored,
-            ...(event.signature !== undefined ? { signature: event.signature } : {}),
-          };
+          yield { ...event, thinking: restored };
         }
         break;
       }
       case "tool_call_start": {
         const flushedText = textRestorer.flush();
         if (flushedText.length > 0) {
-          yield { type: "text_delta", text: flushedText };
+          yield { type: "text_delta", text: flushedText, ...(textIndex !== undefined ? { outputIndex: textIndex } : {}) };
         }
         const flushedThinking = thinkingRestorer.flush();
         if (flushedThinking.length > 0) {
-          yield { type: "thinking_delta", thinking: flushedThinking };
+          yield { type: "thinking_delta", thinking: flushedThinking, ...(thinkingIndex !== undefined ? { outputIndex: thinkingIndex } : {}) };
         }
         toolRestorers.set(event.id, masker.createStreamRestorer({ jsonStringEscape: true }));
         yield event;
@@ -1277,11 +1285,11 @@ export async function* restoreStreamEvents(
       case "error": {
         const flushedThinking = thinkingRestorer.flush();
         if (flushedThinking.length > 0) {
-          yield { type: "thinking_delta", thinking: flushedThinking };
+          yield { type: "thinking_delta", thinking: flushedThinking, ...(thinkingIndex !== undefined ? { outputIndex: thinkingIndex } : {}) };
         }
         const flushedText = textRestorer.flush();
         if (flushedText.length > 0) {
-          yield { type: "text_delta", text: flushedText };
+          yield { type: "text_delta", text: flushedText, ...(textIndex !== undefined ? { outputIndex: textIndex } : {}) };
         }
         yield event;
         break;

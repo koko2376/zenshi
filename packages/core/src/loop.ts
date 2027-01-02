@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import type {
   ContentPart as AiContentPart,
   GenerationRequest,
   Message as AiMessage,
   PersistentReasoningMode,
   ReasoningEffort,
+  ResponsesReasoningState,
   RouteSelectedEvent,
   StopReason,
   StreamErrorInfo,
@@ -21,6 +23,7 @@ import {
   inferModelCapabilities,
   isProviderContextOverflowError,
   lookupCatalogContextWindow,
+  mergeResponsesReasoning,
   parsePersistentDeadlineMs,
 } from "@zenshi/ai";
 import {
@@ -649,10 +652,39 @@ export function contextMessageToAiMessage(msg: ContextMessage): AiMessage {
     }
   }
 
+  if (msg.role === "assistant" && msg.responsesReasoning) {
+    return { role: "assistant", content: parts, responsesReasoning: msg.responsesReasoning };
+  }
   return {
     role: msg.role === "assistant" ? "assistant" : "user",
     content: parts.length > 0 ? parts : [{ type: "text", text: "" }],
   };
+}
+
+function withoutReplayState(message: AiMessage): AiMessage {
+  if (message.responsesReasoning === undefined) return message;
+  const { responsesReasoning: _, ...visible } = message;
+  return visible;
+}
+
+function replaySafeDiagnostic(
+  text: string,
+  history: readonly AiMessage[],
+  pending?: ResponsesReasoningState,
+): string {
+  // Custom transports can quote an item or even the request in their error.
+  if (/"(?:responsesReasoning|encryptedContent|encrypted_content)"\s*:/.test(text)) {
+    return "Provider diagnostic omitted because it contains private replay data.";
+  }
+  const scrub = (state?: ResponsesReasoningState) => {
+    for (const item of state?.items ?? []) {
+      const opaque = item.encryptedContent.trim();
+      if (opaque) text = text.replaceAll(opaque, "[redacted]");
+    }
+  };
+  scrub(pending);
+  for (const message of history) scrub(message.responsesReasoning);
+  return text;
 }
 
 function toSessionUsage(usage: AiTokenUsage): SessionTokenUsage {
@@ -1185,6 +1217,7 @@ export async function* runAgentLoop(
 
     const sessionCtx = buildSessionContext(session, undefined, {
       systemPrefix: stablePrefix.systemPrompt,
+      includeResponsesReasoning: true,
     });
 
     const stickyCacheKey = `${sessionId.slice(0, 24)}:${stablePrefix.prefixHash.slice(0, 39)}`;
@@ -1197,9 +1230,12 @@ export async function* runAgentLoop(
             minCharsToSlim: 2_400,
           }).messages
         : sessionCtx.messages;
-    let outboundMessages: AiMessage[] = [
-      ...evictStaleOutboundToolImages(wireContextMessages.map(contextMessageToAiMessage)),
-    ];
+    const originalMessages = evictStaleOutboundToolImages(wireContextMessages.map(contextMessageToAiMessage));
+    // Hooks see only visible content. Detach it so an in-place transform cannot
+    // silently associate an earlier response's private state with a new message.
+    let outboundMessages = originalMessages.map((message) =>
+      message.responsesReasoning ? structuredClone(withoutReplayState(message)) : message,
+    );
     if (config.onTransformContext) {
       const ctxPatch = await config.onTransformContext({
         sessionId,
@@ -1210,7 +1246,7 @@ export async function* runAgentLoop(
         messages: outboundMessages,
       });
       if (ctxPatch?.messages && Array.isArray(ctxPatch.messages) && ctxPatch.messages.length > 0) {
-        outboundMessages = [...ctxPatch.messages];
+        outboundMessages = ctxPatch.messages.map(withoutReplayState);
       }
       if (ctxPatch?.additionalContext && ctxPatch.additionalContext.trim().length > 0) {
         outboundMessages.push({
@@ -1306,7 +1342,14 @@ export async function* runAgentLoop(
           cacheControl: stablePrefix.cacheControl,
         },
       ],
-      messages: outboundMessages,
+      // A hook may return a cloned transcript. Restore only unchanged original
+      // slots and never accept replay metadata supplied by a hook.
+      messages: outboundMessages.map((message, index) => {
+        const visible = withoutReplayState(message);
+        const original = originalMessages[index];
+        return original?.responsesReasoning && isDeepStrictEqual(visible, withoutReplayState(original))
+          ? original : visible;
+      }),
       tools: buildTurnAiTools(),
       enablePromptCache: true,
       promptCacheKey: stickyCacheKey,
@@ -1331,6 +1374,7 @@ export async function* runAgentLoop(
     const textChunks: string[] = [];
     const thinkingChunks: string[] = [];
     let thinkingSignature: string | undefined;
+    let responsesReasoning: ResponsesReasoningState | undefined;
     const pendingToolCalls: Array<{
       readonly id: string;
       readonly name: string;
@@ -1410,6 +1454,7 @@ export async function* runAgentLoop(
         const event = nextResult.value;
         switch (event.type) {
           case "route_selected":
+            responsesReasoning = undefined;
             resolvedModel = event.model;
             resolvedEndpointId = event.nodeId;
             if (event.persistentReasoningFallback && usePersistentReasoning) {
@@ -1420,10 +1465,12 @@ export async function* runAgentLoop(
             }
             yield { type: "route_selected", route: event };
             break;
-          case "retry_reset":
+          case "retry_reset": {
+            const reason = replaySafeDiagnostic(event.reason, request.messages, responsesReasoning);
             textChunks.length = 0;
             thinkingChunks.length = 0;
             thinkingSignature = undefined;
+            responsesReasoning = undefined;
             pendingToolCalls.length = 0;
             turnUsage = EMPTY_USAGE;
             turnError = undefined;
@@ -1432,13 +1479,17 @@ export async function* runAgentLoop(
               type: "turn_retry_reset",
               attempt: event.attempt,
               maxAttempts: event.maxAttempts,
-              reason: event.reason,
+              reason,
             };
             break;
+          }
           case "text_delta":
             if (turnTtftMs === undefined) turnTtftMs = Date.now() - turnStartMs;
             textChunks.push(event.text);
             yield { type: "text_delta", text: event.text };
+            break;
+          case "responses_reasoning":
+            responsesReasoning = mergeResponsesReasoning(responsesReasoning, event.state);
             break;
           case "thinking_delta":
             if (turnTtftMs === undefined) turnTtftMs = Date.now() - turnStartMs;
@@ -1633,6 +1684,11 @@ export async function* runAgentLoop(
     }
 
     if (turnError) {
+      if (responsesReasoning || request.messages.some((message) => message.responsesReasoning)) {
+        // An arbitrary transport exception can reference the complete request.
+        const { cause: _, ...details } = turnError;
+        turnError = { ...details, message: replaySafeDiagnostic(details.message, request.messages, responsesReasoning) };
+      }
       yield { type: "error", error: turnError };
     } else {
       overflowCompactionRetried = false;
@@ -1680,10 +1736,14 @@ export async function* runAgentLoop(
       ...(tc.thoughtSignature !== undefined ? { thoughtSignature: tc.thoughtSignature } : {}),
     }));
 
-    if (assistantParts.length > 0 || toolCallRecords.length > 0) {
+    if (turnError || turnStopReason === "error" || turnStopReason === "cancelled") {
+      responsesReasoning = undefined;
+    }
+    if (assistantParts.length > 0 || toolCallRecords.length > 0 || responsesReasoning) {
       await session.appendMessage({
         role: "assistant",
-        content: assistantParts.length > 0 ? assistantParts : [{ type: "text", text: "" }],
+        content: assistantParts.length > 0 || responsesReasoning ? assistantParts : [{ type: "text", text: "" }],
+        ...(responsesReasoning ? { responsesReasoning } : {}),
         ...(toolCallRecords.length > 0 ? { toolCalls: toolCallRecords } : {}),
         usage: toSessionUsage(turnUsage),
         model: resolvedModel,

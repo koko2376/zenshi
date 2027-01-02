@@ -444,12 +444,14 @@ function buildProviderGroups(
 }
 
 function SwitchRow({
+  testId,
   label,
   description,
   checked,
   onChange,
   disabled = false,
 }: {
+  readonly testId?: string;
   readonly label: string;
   readonly description?: string;
   readonly checked: boolean;
@@ -467,6 +469,7 @@ function SwitchRow({
       <button
         type="button"
         role="switch"
+        data-testid={testId}
         aria-checked={checked}
         aria-label={label}
         disabled={disabled}
@@ -2159,7 +2162,7 @@ export function SettingsView({
           {
             id: "appearance-shortcuts" as SettingsTabId,
             label: t("settings.tab.appearance"),
-            keywords: "appearance theme dark light language icon width zoom 外观 主题 语言 图标 列宽 缩放",
+            keywords: "appearance theme dark light language icon width zoom keep work details collapsed 外观 主题 语言 图标 列宽 缩放 保持工作过程折叠 思考 工具调用",
             Icon: Palette,
           },
           {
@@ -3032,6 +3035,18 @@ export function SettingsView({
                     }}
                   />
                 </div>
+
+                <SwitchRow
+                  testId="settings-keep-work-collapsed"
+                  label={locale.startsWith("zh") ? "保持工作过程折叠" : "Keep work details collapsed"}
+                  description={locale.startsWith("zh")
+                    ? "将思考和工具调用收在一行，回复正文照常显示。"
+                    : "Group thinking and tool calls into one row while keeping the reply visible."}
+                  checked={settings.appearance.keepWorkCollapsed === true}
+                  onChange={(next) => {
+                    void updateAppearance({ keepWorkCollapsed: next });
+                  }}
+                />
 
                 {/* Interface Zoom */}
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">

@@ -32,6 +32,8 @@ export interface SwarmRuntimeSnapshot {
   readonly discarded?: boolean;
   readonly pausedWorkers: readonly string[];
   readonly blocked: readonly string[];
+  /** Pre-dispatch failures only. Never infer this from worker-authored board text. */
+  readonly routeFailures?: readonly { readonly name: string; readonly model: string }[];
   readonly frozen: readonly SavedWorker[];
   readonly reservations: readonly SavedWorker[];
   readonly pending: readonly Assignment[];
@@ -69,6 +71,8 @@ function validWorker(worker: SavedWorker): boolean {
 function checkSnapshot(raw: SwarmRuntimeSnapshot, sessionId: string): void {
   if (!raw || raw.schemaVersion !== 1 || raw.sessionId !== sessionId || typeof raw.paused !== "boolean" ||
       !strings(raw.pausedWorkers) || !strings(raw.blocked) || !strings(raw.seenAssignments) ||
+      (raw.routeFailures !== undefined && (!Array.isArray(raw.routeFailures) || raw.routeFailures.some((failure) =>
+        !failure || typeof failure.name !== "string" || typeof failure.model !== "string"))) ||
       !Number.isSafeInteger(raw.nextAssignmentOrder) || raw.nextAssignmentOrder < 0 ||
       !Array.isArray(raw.pending) || !raw.pending.every(validTask) ||
       !Array.isArray(raw.reservations) || !raw.reservations.every(validWorker) ||
@@ -119,6 +123,9 @@ export async function loadRuntimeSnapshot(
     ...(saved?.discarded === true && !saved.paused && !frozen.length && !pendingCount ? { discarded: true } : {}),
     pausedWorkers: saved?.pausedWorkers.filter(live) ?? [],
     blocked: saved?.blocked.filter(live) ?? [],
+    ...(saved?.routeFailures?.length && !saved.discarded ? {
+      routeFailures: saved.routeFailures.filter(({ name }) => live(name) && saved.blocked.includes(name)),
+    } : {}),
     nextAssignmentOrder: saved?.nextAssignmentOrder ?? 0,
     seenAssignments: saved?.seenAssignments ?? [],
   };

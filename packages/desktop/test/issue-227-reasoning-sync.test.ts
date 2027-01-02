@@ -52,6 +52,7 @@ async function launch() {
   const started = Promise.withResolvers<void>();
   const created = Promise.withResolvers<void>();
   const update = vi.fn(async (params: object) => ({ ok: true, ...params }));
+  const agents = vi.fn(async (params: Record<string, unknown>) => ({ ok: true, sessionId: params.sessionId }));
   host.request.mockReset().mockImplementation(async (method: string, params: Record<string, unknown>) => {
     if (method === "session.create") {
       started.resolve();
@@ -59,6 +60,7 @@ async function launch() {
       return { sessionId: "remote", model: params.group };
     }
     if (method === "session.setReasoningEffort") return update(params);
+    if (method === "session.setAgentModels") return agents(params);
     if (method === "session.followUp") return { ok: true, turnId: params.turnId };
     if (method === "session.prompt") return { finalText: "ok", stopReason: "end_turn" };
     return {};
@@ -74,7 +76,9 @@ async function launch() {
   const sessionId = summary.id;
   await started.promise;
   return {
-    created, update, summary,
+    created, update, summary, agents,
+    select: (patch: Omit<DesktopRpcMap["session.setAgentModels"]["params"], "sessionId">) =>
+      invoke("session.setAgentModels", { sessionId, ...patch }),
     set: (reasoningEffort: "xhigh" | "max" | "high", persistentReasoning?: boolean) =>
       invoke("session.setReasoningEffort", { sessionId, reasoningEffort, persistentReasoning }),
     queue: () => invoke("session.followUp", { sessionId, instruction: "next" }),
@@ -84,6 +88,73 @@ async function launch() {
     methods: () => host.request.mock.calls.map(([method]) => method).filter((name) => name.startsWith("session.")),
   };
 }
+
+describe("#232 conversation worker models", () => {
+  it("applies the newest worker and subagent overrides and resets before any queued or main turn", async () => {
+    const h = await launch();
+    await h.select({ swarmModel: "group/old", subagentModel: "model/pin", subagentReasoningEffort: "max" });
+    await h.select({ swarmModel: "auto/team" });
+    h.agents.mockImplementationOnce(async (params) => {
+      await h.select({ swarmModel: null, subagentModel: "inherit", subagentReasoningEffort: null });
+      return { ok: true, sessionId: params.sessionId };
+    });
+    await h.queue();
+    const first = h.prompt();
+    h.created.resolve();
+    await first;
+    expect(h.agents.mock.calls).toEqual([
+      [{ sessionId: "remote", swarmModel: "auto/team", subagentModel: "model/pin", subagentReasoningEffort: "max" }],
+      [{ sessionId: "remote", swarmModel: "", subagentModel: "inherit", subagentReasoningEffort: "" }],
+    ]);
+    expect(h.methods()).toEqual(["session.create", "session.setAgentModels", "session.setAgentModels", "session.followUp", "session.prompt"]);
+    const { summary } = await h.get();
+    expect(summary.swarmModel).toBeUndefined();
+    expect(summary.subagentModel).toBe("inherit");
+    expect(summary.subagentReasoningEffort).toBeUndefined();
+    expect(summary.groupId).toBe(h.summary.groupId);
+  });
+
+  it("waits for live edits and keeps unrelated settings when a later acknowledgement fails", async () => {
+    const h = await launch();
+    h.created.resolve();
+    await h.prompt();
+    const gate = Promise.withResolvers<void>();
+    h.agents.mockImplementationOnce(async (params) => {
+      await gate.promise;
+      return { ok: true, sessionId: params.sessionId };
+    });
+    const first = h.select({ swarmModel: "inherit" });
+    const second = h.select({ swarmModel: "group/team" });
+    const queued = h.queue();
+    const sent = h.prompt();
+    expect(h.agents).toHaveBeenCalledTimes(1);
+    gate.resolve();
+    await Promise.all([first, second, queued, sent]);
+    expect(h.methods().slice(2)).toEqual(["session.setAgentModels", "session.setAgentModels", "session.followUp", "session.prompt"]);
+    h.agents.mockResolvedValueOnce({ ok: true, sessionId: "other" });
+    await expect(h.select({ swarmModel: null })).rejects.toThrow(/confirm/i);
+    h.agents.mockRejectedValueOnce(new Error("busy"));
+    await expect(h.select({ swarmModel: "model/other" })).rejects.toThrow("busy");
+    expect((await h.get()).summary).toMatchObject({ swarmModel: "group/team", reasoningEffort: "high" });
+    await h.select({ swarmModel: null });
+    expect(h.agents).toHaveBeenLastCalledWith({ sessionId: "remote", swarmModel: "" });
+    expect((await h.get()).summary.swarmModel).toBeUndefined();
+  });
+
+  it("holds the first prompt and queue on a rejected worker choice and reopens with the same pin", async () => {
+    const h = await launch();
+    await h.select({ swarmModel: "model/worker" });
+    await h.queue();
+    h.agents.mockResolvedValueOnce({ ok: false, sessionId: "remote" });
+    const first = h.prompt();
+    h.created.resolve();
+    await expect(first).resolves.toMatchObject({ ok: false });
+    expect(h.methods()).toEqual(["session.create", "session.setAgentModels", "session.dispose"]);
+    await h.prompt();
+    expect(h.methods().slice(3)).toEqual(["session.create", "session.followUp", "session.prompt"]);
+    expect(host.request).toHaveBeenCalledWith("session.create", expect.objectContaining({ swarmModel: "model/worker" }));
+  });
+});
 
 describe("#227 desktop reasoning settings", () => {
   it("reconciles the latest choice before replaying the queue or dispatching the first turn", async () => {

@@ -300,8 +300,7 @@ export class SessionStore {
           lineNumber: slice.lineNumber,
           byteOffset: slice.byteStart,
           byteLength: slice.byteEnd - slice.byteStart,
-          rawSnippet: sanitizeSnippet(slice.text),
-          reason: formatErrorMessage(err),
+          ...recoveryDetails(slice.text, err),
         };
         if (isLastNonEmpty) {
           tailCorruptSlice = slice;
@@ -320,8 +319,7 @@ export class SessionStore {
           lineNumber: slice.lineNumber,
           byteOffset: slice.byteStart,
           byteLength: slice.byteEnd - slice.byteStart,
-          rawSnippet: sanitizeSnippet(slice.text),
-          reason: formatErrorMessage(err),
+          ...recoveryDetails(slice.text, err),
         };
         if (isLastNonEmpty) {
           tailCorruptSlice = slice;
@@ -340,8 +338,7 @@ export class SessionStore {
           lineNumber: slice.lineNumber,
           byteOffset: slice.byteStart,
           byteLength: slice.byteEnd - slice.byteStart,
-          rawSnippet: sanitizeSnippet(slice.text),
-          reason: formatErrorMessage(err),
+          ...recoveryDetails(slice.text, err),
         };
         if (isLastNonEmpty) {
           tailCorruptSlice = slice;
@@ -817,6 +814,14 @@ async function readFirstLineUtf8(filePath: string): Promise<string | null> {
   } finally {
     await handle.close();
   }
+}
+
+function recoveryDetails(raw: string, err: unknown): Pick<SessionRecoveryWarning, "rawSnippet" | "reason"> {
+  // JSON.parse diagnostics can quote the bad token, even far beyond the preview.
+  if (raw.includes('"responsesReasoning"') || raw.includes('"encryptedContent"')) {
+    return { rawSnippet: "[replay metadata omitted]", reason: "Invalid session record with replay metadata." };
+  }
+  return { rawSnippet: sanitizeSnippet(raw), reason: formatErrorMessage(err) };
 }
 
 function sanitizeSnippet(raw: string): string {

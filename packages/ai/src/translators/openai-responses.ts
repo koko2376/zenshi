@@ -20,6 +20,9 @@ import {
   type Message,
   type ModelPricing,
   type ReasoningEffort,
+  type ResponsesOutputSlot,
+  type ResponsesReasoningItem,
+  type ResponsesReasoningState,
   type StopReason,
   type StreamEvent,
   type TextPart,
@@ -30,6 +33,7 @@ import {
 } from "../ir.js";
 import type { SseEvent } from "../sse.js";
 import { resolveWireEffort } from "../model-capabilities.js";
+import { redactResponsesError, responsesScope } from "../responses-reasoning.js";
 import { messagesWithToolResults } from "./tool-results.js";
 import {
   asArray,
@@ -92,7 +96,6 @@ export type ResponsesPersistentRejectKind =
 
 export interface ResponsesDecodeStreamContext extends DecodeStreamContext {
   readonly persistentReasoning?: boolean;
-  readonly baseUrl?: string;
   readonly apiKey?: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly fetchImpl?: typeof globalThis.fetch;
@@ -103,6 +106,9 @@ export interface ResponsesDecodeStreamContext extends DecodeStreamContext {
 
 export interface PollBackgroundResponseOptions {
   readonly baseUrl: string;
+  readonly responsesScope?: string;
+  /** Partial items supplied by the initial queued or in-progress POST. */
+  readonly initialOutput?: readonly unknown[];
   readonly responseId: string;
   readonly apiKey?: string;
   readonly headers?: Readonly<Record<string, string>>;
@@ -312,12 +318,12 @@ export async function retrieveOpenAIResponse(options: {
     ...(options.signal ? { signal: options.signal } : {}),
   });
   if (!response.ok) {
-    const bodyText = await response.text().catch(() => "");
+    const bodyText = redactResponsesError(await response.text().catch(() => ""));
     throw new Error(
       `HTTP ${response.status} failed retrieving response "${options.responseId}"${bodyText.trim() ? `: ${bodyText.trim().slice(0, 300)}` : ""}`,
     );
   }
-  const json: unknown = await response.json();
+  const json: unknown = await response.json().catch(() => undefined);
   if (!isRecord(json)) {
     throw new Error(`Expected JSON object retrieving response "${options.responseId}"`);
   }
@@ -328,13 +334,22 @@ export async function retrieveOpenAIResponse(options: {
  * Poll a background OpenAI Responses job until it reaches a terminal status
  * (`completed`, `incomplete`, `failed`, or `cancelled`), emitting IR stream events.
  */
-export async function* pollBackgroundResponse(
+export function pollBackgroundResponse(options: PollBackgroundResponseOptions): AsyncIterable<StreamEvent> {
+  const output = new ResponsesOutput();
+  output.recordSnapshot(options.initialOutput);
+  return pollWithOutput(options, output);
+}
+
+async function* pollWithOutput(
   options: PollBackgroundResponseOptions,
+  output: ResponsesOutput,
 ): AsyncIterable<StreamEvent> {
   const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 1_500);
   const maxPollMs = Math.max(1, options.maxPollMs ?? 30 * 60 * 1_000);
   const startedAt = Date.now();
   const decodeCtx: DecodeStreamContext = {
+    baseUrl: options.baseUrl,
+    responsesScope: options.responsesScope,
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.pricing !== undefined ? { pricing: options.pricing } : {}),
   };
@@ -370,7 +385,6 @@ export async function* pollBackgroundResponse(
             code: "ABORTED",
             message: "Background response polling aborted",
             retryable: false,
-            cause: err,
           },
         };
         return;
@@ -380,9 +394,8 @@ export async function* pollBackgroundResponse(
         type: "error",
         error: {
           code: "NETWORK_ERROR",
-          message,
+          message: output.diagnostic(message),
           retryable: true,
-          cause: err,
         },
       };
       return;
@@ -392,11 +405,11 @@ export async function* pollBackgroundResponse(
     options.onStatus?.(status);
 
     if (status === "completed" || status === "incomplete") {
-      const events = openaiResponsesTranslator.decodeJsonResponse(body, decodeCtx);
-      for (const ev of events) {
-        yield ev;
-      }
+      yield* decodeResponsesJson(body, decodeCtx, output);
       return;
+    }
+    if (status === "in_progress" || status === "queued") {
+      output.recordSnapshot(body.output);
     }
 
     if (status === "cancelled") {
@@ -417,9 +430,10 @@ export async function* pollBackgroundResponse(
     }
 
     if (status === "failed") {
+      output.recordSnapshot(body.output);
       const errObj = isRecord(body.error) ? body.error : undefined;
-      const code = asString(errObj?.code) ?? asString(errObj?.type) ?? "RESPONSES_ERROR";
-      const message = responseErrorMessage(errObj ?? {}, "Background response failed");
+      const code = output.diagnostic(asString(errObj?.code) ?? asString(errObj?.type) ?? "RESPONSES_ERROR");
+      const message = output.diagnostic(responseErrorMessage(errObj ?? {}, "Background response failed"));
       yield {
         type: "error",
         error: {
@@ -499,8 +513,209 @@ function decodeFunctionOutput(output: unknown): ToolResultPart["content"] {
   return content;
 }
 
-function encodeInputItems(req: GenerationRequest): Record<string, unknown>[] {
+function scopeFor(ctx?: DecodeStreamContext, model = ctx?.model): string | undefined {
+  if (ctx?.responsesScope !== undefined) return ctx.responsesScope.trim() ? ctx.responsesScope : undefined;
+  return ctx?.baseUrl?.trim() && model?.trim() ? responsesScope(ctx.baseUrl, model) : undefined;
+}
+
+function outputIndex(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function summaryTexts(item: Record<string, unknown>): string[] {
+  return (asArray(item.summary) ?? []).flatMap((s) =>
+    isRecord(s) && (s.type === undefined || s.type === "summary_text") && typeof s.text === "string" ? [s.text] : [],
+  );
+}
+
+/** Keep protocol metadata separate from display text. A terminal snapshot may supply
+ * encrypted_content missing from output_item.done, or omit a field already streamed. */
+class ResponsesOutput {
+  private readonly byId = new Map<string, number>();
+  private readonly byCallId = new Map<string, number>();
+  private readonly order = new Map<number, ResponsesOutputSlot>();
+  private readonly reasoning = new Map<number, ResponsesReasoningItem>();
+  private nextIndex = 0;
+
+  indexFor(payload: Record<string, unknown>): number | undefined {
+    const id = asString(payload.item_id);
+    return (id ? this.byId.get(id) : undefined) ?? outputIndex(payload.output_index);
+  }
+
+  record(item: Record<string, unknown>, at?: number): number {
+    const id = asString(item.id) || undefined;
+    const callId = item.type === "function_call" ? asString(item.call_id) : undefined;
+    const known = (id ? this.byId.get(id) : undefined) ?? (callId ? this.byCallId.get(callId) : undefined);
+    let index = known ?? at ?? this.nextIndex;
+    // A shortened terminal snapshot can number the remaining items from zero.
+    // Never transfer a summary or encrypted payload between different items.
+    const slot = this.order.get(index);
+    const priorId = this.reasoning.get(index)?.id;
+    if (known === undefined && slot && (slot.type !== item.type ||
+        (priorId && id && id !== priorId && !priorId.startsWith("rs_tmp_")) ||
+        (slot.type === "function_call" && callId && callId !== slot.callId))) {
+      index = this.nextIndex;
+    }
+    if (id) this.byId.set(id, index);
+    if (callId) this.byCallId.set(callId, index);
+    this.nextIndex = Math.max(this.nextIndex, index + 1);
+    if (item.type === "reasoning") {
+      const prior = this.reasoning.get(index);
+      const summary = summaryTexts(item);
+      const encrypted = asString(item.encrypted_content);
+      this.reasoning.set(index, {
+        outputIndex: index,
+        ...(id || prior?.id ? { id: id ?? prior?.id } : {}),
+        encryptedContent: encrypted?.trim() ? encrypted : prior?.encryptedContent ?? "",
+        summary: summary.length ? summary : prior?.summary ?? [],
+      });
+      this.order.set(index, { type: "reasoning", outputIndex: index });
+    } else if (item.type === "function_call") {
+      this.order.set(index, { type: "function_call", callId: callId || id || `call_${index}` });
+    } else if (item.type === "message") {
+      let textLength = 0;
+      for (const block of asArray(item.content) ?? []) {
+        if (isRecord(block) && typeof block.text === "string") textLength += block.text.length;
+      }
+      if (textLength || !this.order.has(index)) this.order.set(index, { type: "message", textLength });
+    }
+    return index;
+  }
+
+  textDelta(index: number | undefined, text: string): void {
+    if (index === undefined) return;
+    const prior = this.order.get(index);
+    if (prior && prior.type !== "message") return;
+    this.order.set(index, { type: "message", textLength: (prior?.textLength ?? 0) + text.length });
+    this.nextIndex = Math.max(this.nextIndex, index + 1);
+  }
+
+  recordSnapshot(items: unknown): void {
+    asArray(items)?.forEach((item, index) => {
+      if (isRecord(item)) this.record(item, index);
+    });
+  }
+
+  summaryPart(payload: Record<string, unknown>, text: string, append: boolean): void {
+    let index = this.indexFor(payload);
+    if (index === undefined && !asString(payload.item_id)) return;
+    const part = outputIndex(payload.summary_index) ?? 0;
+    if (index === undefined || !this.reasoning.has(index)) {
+      index = this.record({ type: "reasoning", id: payload.item_id }, index);
+    }
+    const item = this.reasoning.get(index)!;
+    const summary = [...item.summary];
+    // Ignore sparse/invalid part numbers instead of allocating an unbounded array.
+    if (part > summary.length) return;
+    summary[part] = append ? (summary[part] ?? "") + text : text;
+    this.reasoning.set(index, { ...item, summary });
+  }
+
+  diagnostic(message: string): string {
+    for (const { encryptedContent } of this.reasoning.values()) {
+      if (encryptedContent) message = message.replaceAll(encryptedContent, "[redacted]");
+    }
+    return redactResponsesError(message);
+  }
+
+  event(ctx?: DecodeStreamContext, model?: string): StreamEvent | undefined {
+    if (!this.reasoning.size) return undefined;
+    const scope = scopeFor(ctx, ctx?.model ?? model);
+    if (!scope) return undefined;
+    const items = [...this.reasoning.values()]
+      .filter((item) => item.encryptedContent && !item.id?.startsWith("rs_tmp_"))
+      .sort((a, b) => a.outputIndex - b.outputIndex);
+    if (!items.length) return undefined;
+    const outputOrder = [...this.order].sort(([a], [b]) => a - b).map(([, slot]) => slot);
+    return { type: "responses_reasoning", state: { scope, items, outputOrder } };
+  }
+}
+
+function wireReasoning(item: ResponsesReasoningItem): Record<string, unknown> {
+  // References to server-stored IDs can be invalid on stateless requests.
+  return {
+    type: "reasoning",
+    encrypted_content: item.encryptedContent,
+    summary: item.summary.map((text) => ({ type: "summary_text", text })),
+  };
+}
+
+type WireItem = Record<string, unknown>;
+
+/** The generic IR coalesces assistant text. Restore output boundaries only if the
+ * current text and complete set of calls still match the captured order. */
+function orderedAssistantItems(
+  visible: WireItem[],
+  state: ResponsesReasoningState,
+  seen: Set<string>,
+  gatewayId?: string,
+): WireItem[] {
+  const reasoning = new Map<number, WireItem>();
+  for (const item of state.items) {
+    if (!item || outputIndex(item.outputIndex) === undefined || !asString(item.encryptedContent)?.trim() ||
+        !Array.isArray(item.summary) || !item.summary.every((value) => typeof value === "string")) continue;
+    const key = item.id ? `id:${item.id}` : `content:${item.encryptedContent}`;
+    if (seen.has(key) || reasoning.has(item.outputIndex)) continue;
+    seen.add(key);
+    reasoning.set(item.outputIndex, {
+      ...wireReasoning(item),
+      ...(gatewayId ? { id: `rs_${gatewayId}_${item.outputIndex}` } : {}),
+    });
+  }
+  if (!reasoning.size) return visible;
+  if (Array.isArray(state.outputOrder) && state.outputOrder.length) {
+    const callItems = visible.filter((item) => item.type === "function_call");
+    const calls = new Map(callItems.map((item) => [item.call_id, item]));
+    const text = visible.flatMap((item) => asArray(item.content) ?? [])
+      .map((block) => isRecord(block) ? asString(block.text) ?? "" : "").join("");
+    const ordered: WireItem[] = [];
+    const used = new Set<number>();
+    let offset = 0;
+    let valid = calls.size === callItems.length;
+    for (const slot of state.outputOrder) {
+      if (!slot || !valid) {
+        valid = false;
+        break;
+      }
+      if (slot.type === "reasoning") {
+        const item = reasoning.get(slot.outputIndex);
+        if (item && !used.has(slot.outputIndex)) {
+          ordered.push(item);
+          used.add(slot.outputIndex);
+        }
+      } else if (slot.type === "function_call") {
+        const call = calls.get(slot.callId);
+        if (!call) {
+          valid = false;
+          break;
+        }
+        ordered.push(call);
+        calls.delete(slot.callId);
+      } else if (slot.type === "message" && outputIndex(slot.textLength) !== undefined) {
+        if (slot.textLength > 0) ordered.push({
+          type: "message", role: "assistant",
+          ...(gatewayId ? { id: `msg_${gatewayId}_${ordered.length}`, status: "completed" } : {}),
+          content: [{ type: "output_text", text: text.slice(offset, offset + slot.textLength) }],
+        });
+        offset += slot.textLength;
+      } else {
+        valid = false;
+        break;
+      }
+    }
+    if (valid && offset === text.length && used.size === reasoning.size && !calls.size) {
+      return ordered;
+    }
+  }
+  const fallback = [...visible];
+  for (const [index, item] of [...reasoning].sort(([a], [b]) => a - b)) fallback.splice(index, 0, item);
+  return fallback;
+}
+
+function encodeInputItems(req: GenerationRequest, ctx: EndpointAuthContext): Record<string, unknown>[] {
   const items: Record<string, unknown>[] = [];
+  const scope = ctx.omitReasoningReplay ? undefined : scopeFor(ctx);
+  const seen = new Set<string>();
 
   for (const msg of messagesWithToolResults(req, "openai-responses")) {
     if (msg.role === "tool") {
@@ -518,13 +733,10 @@ function encodeInputItems(req: GenerationRequest): Record<string, unknown>[] {
 
     if (msg.role === "assistant") {
       const textBlocks: Record<string, unknown>[] = [];
-      const thinkingTexts: string[] = [];
       const functionCalls: Record<string, unknown>[] = [];
 
       for (const part of msg.content) {
-        if (part.type === "thinking" && part.thinking.length > 0) {
-          thinkingTexts.push(part.thinking);
-        } else if (part.type === "text" && part.text.length > 0) {
+        if (part.type === "text" && part.text.length > 0) {
           textBlocks.push({ type: "output_text", text: part.text });
         } else if (part.type === "tool_call") {
           functionCalls.push({
@@ -536,22 +748,12 @@ function encodeInputItems(req: GenerationRequest): Record<string, unknown>[] {
         }
       }
 
-      if (thinkingTexts.length > 0) {
-        items.push({
-          type: "reasoning",
-          summary: [{ type: "summary_text", text: thinkingTexts.join("") }],
-        });
-      }
-      if (textBlocks.length > 0) {
-        items.push({
-          type: "message",
-          role: "assistant",
-          content: textBlocks,
-        });
-      }
-      for (const fc of functionCalls) {
-        items.push(fc);
-      }
+      const visible = textBlocks.length
+        ? [{ type: "message", role: "assistant", content: textBlocks }, ...functionCalls]
+        : functionCalls;
+      const state = msg.responsesReasoning;
+      items.push(...(scope && state?.scope === scope && Array.isArray(state.items)
+        ? orderedAssistantItems(visible, state, seen) : visible));
       continue;
     }
 
@@ -605,6 +807,102 @@ function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
   return undefined;
 }
 
+function decodeResponsesJson(body: unknown, ctx?: DecodeStreamContext, output = new ResponsesOutput()): StreamEvent[] {
+  if (!isRecord(body)) {
+    return [
+      {
+        type: "error",
+        error: { code: "INVALID_RESPONSE", message: "Expected JSON object", retryable: false },
+      },
+    ];
+  }
+
+  const events: StreamEvent[] = [];
+  const responseId = asString(body.id);
+  const model = asString(body.model) ?? ctx?.model;
+  const outputItems = asArray(body.output) ?? [];
+  let sawToolCalls = false;
+
+  const seenSummaries = new Set<number>();
+  outputItems.forEach((rawItem, position) => {
+    if (!isRecord(rawItem)) return;
+    const index = output.record(rawItem, position);
+    if (rawItem.type === "reasoning" && !seenSummaries.has(index)) {
+      for (const thinking of summaryTexts(rawItem)) {
+        if (!thinking) continue;
+        seenSummaries.add(index);
+        events.push({ type: "thinking_delta", thinking, outputIndex: index });
+      }
+    } else if (rawItem.type === "message") {
+      const content = asArray(rawItem.content) ?? [];
+      for (const block of content) {
+        if (isRecord(block) && typeof block.text === "string" && block.text.length > 0) {
+          events.push({ type: "text_delta", text: block.text, outputIndex: index });
+        }
+      }
+    } else if (rawItem.type === "function_call") {
+      sawToolCalls = true;
+      const callId = asString(rawItem.call_id) ?? asString(rawItem.id) ?? `call_${index}`;
+      const name = asString(rawItem.name) ?? "";
+      const rawArgs = asString(rawItem.arguments) ?? "{}";
+      const parsed = safeParseToolArguments(rawArgs);
+      events.push({ type: "tool_call_start", id: callId, name, index });
+      if (rawArgs.length > 0) {
+        events.push({ type: "tool_call_delta", id: callId, argumentsDelta: rawArgs, index });
+      }
+      events.push({
+        type: "tool_call_end",
+        id: callId,
+        name,
+        argumentsJson: parsed.repairedJson,
+        arguments: parsed.parsed,
+        ...(parsed.parseError !== undefined ? { parseError: parsed.parseError } : {}),
+        index,
+      });
+    }
+  });
+
+  const usage = parseResponsesUsage(body.usage, ctx);
+  if (usage) {
+    events.push({ type: "usage", usage });
+  }
+
+  const status = asString(body.status)?.toLowerCase();
+  if (status === "failed" || isRecord(body.error)) {
+    const error = isRecord(body.error) ? body.error : {};
+    events.push({
+      type: "error",
+      error: {
+        code: output.diagnostic(asString(error.code) ?? asString(error.type) ?? "RESPONSES_ERROR"),
+        message: output.diagnostic(responseErrorMessage(error, "Upstream response failed")),
+        statusCode: responseErrorStatus(error),
+        retryable: false,
+      },
+    });
+    return events;
+  }
+  let stopReason: StopReason = sawToolCalls ? "tool_use" : "end_turn";
+  if (status === "incomplete") {
+    const details = isRecord(body.incomplete_details) ? body.incomplete_details : undefined;
+    const reason = asString(details?.reason);
+    stopReason = reason === "content_filter" ? "content_filter" : "max_tokens";
+  } else if (status === "cancelled") {
+    stopReason = "cancelled";
+  }
+
+  const metadata = output.event(ctx, model);
+  if (metadata && status !== "cancelled" && status !== "in_progress" && status !== "queued") events.push(metadata);
+  events.push({
+    type: "done",
+    stopReason,
+    ...(usage ? { usage } : {}),
+    ...(responseId ? { responseId } : {}),
+    ...(model ? { model } : {}),
+  });
+
+  return events;
+}
+
 export const openaiResponsesTranslator: ProtocolTranslator = {
   dialect: "openai-responses",
 
@@ -628,8 +926,9 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     const systemParts = normalizeSystemParts(req);
     const body: Record<string, unknown> = {
       model: ctx.model,
-      input: encodeInputItems(req),
+      input: encodeInputItems(req, ctx),
       stream: req.stream ?? true,
+      ...(!ctx.omitEncryptedReasoning ? { include: ["reasoning.encrypted_content"] } : {}),
     };
 
     if (systemParts.length > 0) {
@@ -789,11 +1088,31 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     let model = ctx?.model;
     let finalUsage: TokenUsage | undefined;
     let sawToolCalls = false;
-    let sawTextDelta = false;
+    const output = new ResponsesOutput();
     const rCtx = ctx as ResponsesDecodeStreamContext | undefined;
     const streamedText: string[] | undefined = rCtx?.persistentReasoning ? [] : undefined;
-    let sawThinkingDelta = false;
-    let sawCurrentReasoningPartDelta = false;
+    const seenText = new Set<number | undefined>();
+    const seenThinking = new Set<number | undefined>();
+    const seenParts = new Set<string>();
+    const shown = (seen: Set<number | undefined>, index?: number): boolean =>
+      seen.has(undefined) || (index === undefined ? seen.size > 0 : seen.has(index));
+    function* visibleFallback(item: WireItem, index?: number): Iterable<StreamEvent> {
+      if (item.type === "reasoning" && !shown(seenThinking, index)) {
+        for (const thinking of summaryTexts(item)) {
+          if (!thinking) continue;
+          seenThinking.add(index);
+          yield { type: "thinking_delta", thinking, outputIndex: index };
+        }
+      } else if (item.type === "message" && !shown(seenText, index)) {
+        for (const block of asArray(item.content) ?? []) {
+          const text = isRecord(block) ? asString(block.text) : undefined;
+          if (!text) continue;
+          seenText.add(index);
+          streamedText?.push(text);
+          yield { type: "text_delta", text, outputIndex: index };
+        }
+      }
+    }
     let emittedDone = false;
 
     const isRetryableStreamError = (code: string | undefined, message: string): boolean => {
@@ -813,6 +1132,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     };
 
     for await (const sse of sseEvents) {
+      if (emittedDone) break;
       const text = sse.data.trim();
       if (text.length === 0 || text === "[DONE]") {
         continue;
@@ -829,6 +1149,8 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
       }
 
       const eventType = asString(payload.type) ?? sse.event ?? "";
+      const index = output.indexFor(payload);
+      const partKey = `${index}/${outputIndex(payload.summary_index) ?? 0}`;
 
       switch (eventType) {
         case "response.created":
@@ -837,6 +1159,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           const resp = isRecord(payload.response) ? payload.response : undefined;
           responseId = asString(resp?.id) ?? responseId;
           model = asString(resp?.model) ?? model;
+          output.recordSnapshot(resp?.output);
           const respStatus = asString(resp?.status)?.toLowerCase();
           lastStatus =
             respStatus ??
@@ -851,18 +1174,19 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         case "response.output_text.delta": {
           const delta = asString(payload.delta);
           if (delta && delta.length > 0) {
-            sawTextDelta = true;
+            seenText.add(index);
+            output.textDelta(index, delta);
             streamedText?.push(delta);
-            yield { type: "text_delta", text: delta };
+            yield { type: "text_delta", text: delta, outputIndex: index };
           }
           break;
         }
 
         case "response.reasoning_summary_part.added": {
-          if (sawThinkingDelta) {
-            yield { type: "thinking_delta", thinking: "\n\n" };
+          if (seenThinking.size) {
+            yield { type: "thinking_delta", thinking: "\n\n", outputIndex: index };
           }
-          sawCurrentReasoningPartDelta = false;
+          seenParts.delete(partKey);
           break;
         }
 
@@ -870,30 +1194,34 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         case "response.reasoning_text.delta": {
           const delta = asString(payload.delta);
           if (delta && delta.length > 0) {
-            sawThinkingDelta = true;
-            sawCurrentReasoningPartDelta = true;
-            yield { type: "thinking_delta", thinking: delta };
+            if (eventType === "response.reasoning_summary_text.delta") output.summaryPart(payload, delta, true);
+            seenThinking.add(index);
+            seenParts.add(partKey);
+            yield { type: "thinking_delta", thinking: delta, outputIndex: index };
           }
           break;
         }
 
+        case "response.reasoning_summary_part.done":
         case "response.reasoning_summary_text.done":
         case "response.reasoning_text.done": {
-          if (!sawCurrentReasoningPartDelta) {
-            const doneText = asString(payload.text);
-            if (doneText && doneText.length > 0) {
-              sawThinkingDelta = true;
-              sawCurrentReasoningPartDelta = true;
-              yield { type: "thinking_delta", thinking: doneText };
-            }
+          const doneText = asString(payload.text) ?? (isRecord(payload.part) ? asString(payload.part.text) : undefined);
+          if (!doneText) break;
+          if (eventType !== "response.reasoning_text.done") output.summaryPart(payload, doneText, false);
+          if (!seenParts.has(partKey)) {
+            seenThinking.add(index);
+            seenParts.add(partKey);
+            yield { type: "thinking_delta", thinking: doneText, outputIndex: index };
           }
           break;
         }
 
         case "response.output_item.added": {
           const item = isRecord(payload.item) ? payload.item : undefined;
-          if (item && item.type === "function_call") {
-            const index = asNumber(payload.output_index) ?? byOutputIndex.size;
+          if (!item) break;
+          const itemIndex = output.record(item, index);
+          if (item.type === "function_call") {
+            const index = itemIndex;
             const callId = asString(item.call_id) ?? asString(item.id) ?? `call_${index}`;
             const itemId = asString(item.id) ?? callId;
             const name = asString(item.name) ?? "";
@@ -947,9 +1275,11 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
 
         case "response.output_item.done": {
           const item = isRecord(payload.item) ? payload.item : undefined;
-          if (item && item.type === "function_call") {
+          if (!item) break;
+          const itemIndex = output.record(item, index);
+          if (item.type === "function_call") {
             const itemId = asString(item.id);
-            const outputIndex = asNumber(payload.output_index) ?? byOutputIndex.size;
+            const outputIndex = itemIndex;
             let fn =
               (itemId ? byItemId.get(itemId) : undefined) ??
               byOutputIndex.get(outputIndex);
@@ -982,25 +1312,8 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             if (!fn.closed) {
               yield finalizeFnCall(fn, asString(item.arguments));
             }
-          } else if (item && item.type === "reasoning" && !sawThinkingDelta) {
-            const summaries = asArray(item.summary) ?? [];
-            for (const s of summaries) {
-              const txt = isRecord(s) ? asString(s.text) : undefined;
-              if (txt && txt.length > 0) {
-                sawThinkingDelta = true;
-                yield { type: "thinking_delta", thinking: txt };
-              }
-            }
-          } else if (item && item.type === "message" && !sawTextDelta) {
-            const content = asArray(item.content) ?? [];
-            for (const block of content) {
-              const txt = isRecord(block) ? asString(block.text) : undefined;
-              if (txt && txt.length > 0) {
-                sawTextDelta = true;
-                streamedText?.push(txt);
-                yield { type: "text_delta", text: txt };
-              }
-            }
+          } else {
+            yield* visibleFallback(item, index === undefined && !item.id ? undefined : itemIndex);
           }
           break;
         }
@@ -1009,32 +1322,18 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         case "response.incomplete": {
           const resp = isRecord(payload.response) ? payload.response : undefined;
           const completedOutputs = asArray(resp?.output) ?? [];
-          for (let idx = 0; idx < completedOutputs.length; idx += 1) {
-            const outItem = completedOutputs[idx];
+          for (const [position, outItem] of completedOutputs.entries()) {
             if (!isRecord(outItem)) continue;
-            if (outItem.type === "reasoning" && !sawThinkingDelta) {
-              const summaries = asArray(outItem.summary) ?? [];
-              for (const s of summaries) {
-                const txt = isRecord(s) ? asString(s.text) : undefined;
-                if (txt && txt.length > 0) {
-                  sawThinkingDelta = true;
-                  yield { type: "thinking_delta", thinking: txt };
-                }
-              }
-            } else if (outItem.type === "message" && !sawTextDelta) {
-              const content = asArray(outItem.content) ?? [];
-              for (const block of content) {
-                const txt = isRecord(block) ? asString(block.text) : undefined;
-                if (txt && txt.length > 0) {
-                  sawTextDelta = true;
-                  yield { type: "text_delta", text: txt };
-                }
-              }
-            } else if (outItem.type === "function_call") {
+            const idx = output.record(outItem, position);
+            if (outItem.type !== "function_call") {
+              yield* visibleFallback(outItem, idx);
+            } else {
               const itemId = asString(outItem.id);
               const existing =
                 (itemId ? byItemId.get(itemId) : undefined) ?? byOutputIndex.get(idx);
-              if (!existing) {
+              if (existing && !existing.closed) {
+                yield finalizeFnCall(existing, asString(outItem.arguments));
+              } else if (!existing) {
                 const callId = asString(outItem.call_id) ?? itemId ?? `call_${idx}`;
                 const resolvedId = itemId ?? callId;
                 const name = asString(outItem.name) ?? "";
@@ -1085,6 +1384,8 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             stopReason = reason === "content_filter" ? "content_filter" : "max_tokens";
           }
 
+          const metadata = output.event(ctx, model);
+          if (metadata) yield metadata;
           emittedDone = true;
           yield {
             type: "done",
@@ -1104,9 +1405,10 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             : isRecord(resp?.error)
               ? resp.error
               : payload;
-          const code = asString(errObj.code) ??
-            (errObj !== payload ? asString(errObj.type) : undefined) ?? "RESPONSES_ERROR";
-          const message = responseErrorMessage(errObj, "Upstream responses stream failed");
+          output.recordSnapshot(resp?.output);
+          const code = output.diagnostic(asString(errObj.code) ??
+            (errObj !== payload ? asString(errObj.type) : undefined) ?? "RESPONSES_ERROR");
+          const message = output.diagnostic(responseErrorMessage(errObj, "Upstream responses stream failed"));
           const statusCode = responseErrorStatus(errObj) ?? responseErrorStatus(payload);
           yield {
             type: "error",
@@ -1137,8 +1439,9 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         const snapshot: StreamEvent[] = [];
         const prefix = streamedText?.join("") ?? "";
         let recoveredText = "";
-        for await (const polledEvent of pollBackgroundResponse({
+        for await (const polledEvent of pollWithOutput({
           baseUrl: rCtx.baseUrl,
+          responsesScope: rCtx.responsesScope ?? scopeFor(rCtx, rCtx.model ?? model),
           responseId,
           ...(rCtx.apiKey !== undefined ? { apiKey: rCtx.apiKey } : {}),
           ...(rCtx.headers !== undefined ? { headers: rCtx.headers } : {}),
@@ -1148,7 +1451,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           ...(rCtx.signal !== undefined ? { signal: rCtx.signal } : {}),
           ...(rCtx.pollIntervalMs !== undefined ? { pollIntervalMs: rCtx.pollIntervalMs } : {}),
           ...(rCtx.maxPollMs !== undefined ? { maxPollMs: rCtx.maxPollMs } : {}),
-        })) {
+        }, output)) {
           snapshot.push(polledEvent);
           if (prefix && polledEvent.type === "text_delta") recoveredText += polledEvent.text;
         }
@@ -1176,7 +1479,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             if (suffix) yield { ...polledEvent, text: suffix };
             continue;
           }
-          if (polledEvent.type === "thinking_delta" && sawThinkingDelta) continue;
+          if (polledEvent.type === "thinking_delta" && shown(seenThinking, polledEvent.outputIndex)) continue;
           if (
             polledEvent.type === "tool_call_start" ||
             polledEvent.type === "tool_call_delta" ||
@@ -1234,100 +1537,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     }
   },
 
-  decodeJsonResponse(body: unknown, ctx?: DecodeStreamContext): StreamEvent[] {
-    if (!isRecord(body)) {
-      return [
-        {
-          type: "error",
-          error: { code: "INVALID_RESPONSE", message: "Expected JSON object", retryable: false },
-        },
-      ];
-    }
-
-    const events: StreamEvent[] = [];
-    const responseId = asString(body.id);
-    const model = asString(body.model) ?? ctx?.model;
-    const outputItems = asArray(body.output) ?? [];
-    let sawToolCalls = false;
-
-    outputItems.forEach((rawItem, index) => {
-      if (!isRecord(rawItem)) {
-        return;
-      }
-      if (rawItem.type === "reasoning") {
-        const summaries = asArray(rawItem.summary) ?? [];
-        for (const s of summaries) {
-          if (isRecord(s) && typeof s.text === "string" && s.text.length > 0) {
-            events.push({ type: "thinking_delta", thinking: s.text });
-          }
-        }
-      } else if (rawItem.type === "message") {
-        const content = asArray(rawItem.content) ?? [];
-        for (const block of content) {
-          if (isRecord(block) && typeof block.text === "string" && block.text.length > 0) {
-            events.push({ type: "text_delta", text: block.text });
-          }
-        }
-      } else if (rawItem.type === "function_call") {
-        sawToolCalls = true;
-        const callId = asString(rawItem.call_id) ?? asString(rawItem.id) ?? `call_${index}`;
-        const name = asString(rawItem.name) ?? "";
-        const rawArgs = asString(rawItem.arguments) ?? "{}";
-        const parsed = safeParseToolArguments(rawArgs);
-        events.push({ type: "tool_call_start", id: callId, name, index });
-        if (rawArgs.length > 0) {
-          events.push({ type: "tool_call_delta", id: callId, argumentsDelta: rawArgs, index });
-        }
-        events.push({
-          type: "tool_call_end",
-          id: callId,
-          name,
-          argumentsJson: parsed.repairedJson,
-          arguments: parsed.parsed,
-          ...(parsed.parseError !== undefined ? { parseError: parsed.parseError } : {}),
-          index,
-        });
-      }
-    });
-
-    const usage = parseResponsesUsage(body.usage, ctx);
-    if (usage) {
-      events.push({ type: "usage", usage });
-    }
-
-    const status = asString(body.status)?.toLowerCase();
-    if (status === "failed" || isRecord(body.error)) {
-      const error = isRecord(body.error) ? body.error : {};
-      events.push({
-        type: "error",
-        error: {
-          code: asString(error.code) ?? asString(error.type) ?? "RESPONSES_ERROR",
-          message: responseErrorMessage(error, "Upstream response failed"),
-          statusCode: responseErrorStatus(error),
-          retryable: false,
-        },
-      });
-      return events;
-    }
-    let stopReason: StopReason = sawToolCalls ? "tool_use" : "end_turn";
-    if (status === "incomplete") {
-      const details = isRecord(body.incomplete_details) ? body.incomplete_details : undefined;
-      const reason = asString(details?.reason);
-      stopReason = reason === "content_filter" ? "content_filter" : "max_tokens";
-    } else if (status === "cancelled") {
-      stopReason = "cancelled";
-    }
-
-    events.push({
-      type: "done",
-      stopReason,
-      ...(usage ? { usage } : {}),
-      ...(responseId ? { responseId } : {}),
-      ...(model ? { model } : {}),
-    });
-
-    return events;
-  },
+  decodeJsonResponse: decodeResponsesJson,
 
   decodeRequest(body: unknown, meta?: InboundDecodeMeta): GenerationRequest {
     if (!isRecord(body)) {
@@ -1376,14 +1586,19 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           continue;
         }
         if (item.type === "reasoning") {
-          const summary = asArray(item.summary) ?? [];
-          const text = summary
-            .map((s) => (isRecord(s) ? asString(s.text) ?? "" : ""))
-            .join("");
-          if (text.length > 0) {
+          const summary = summaryTexts(item);
+          const text = summary.join("");
+          const encryptedContent = asString(item.encrypted_content);
+          const scope = encryptedContent?.trim() ? meta?.resolveReasoningScope?.(encryptedContent) : undefined;
+          // A client-supplied issuer or item ID is not proof of provenance. Each
+          // recognized receipt occupies its own position in the inbound sequence.
+          const state = scope?.trim() && encryptedContent
+            ? { scope, items: [{ encryptedContent, summary, outputIndex: 0 }] } : undefined;
+          if (text || state) {
             messages.push({
               role: "assistant",
-              content: [{ type: "thinking", thinking: text }],
+              content: text ? [{ type: "thinking", thinking: text }] : [],
+              ...(state ? { responsesReasoning: state } : {}),
             });
           }
           continue;
@@ -1493,89 +1708,78 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     };
 
     let nextOutputIndex = 0;
-    let textItemId: string | undefined;
-    let textOutputIndex = 0;
-    let textBuffer = "";
-    let reasoningItemId: string | undefined;
-    let reasoningOutputIndex = 0;
-    let reasoningBuffer = "";
+    const reserved = new Set<number>();
+    const allocate = (index?: number): number => {
+      // Leave room for opaque reasoning with no corresponding visible delta.
+      const preferred = meta.includeEncryptedReasoning ? outputIndex(index) : undefined;
+      const slot = preferred !== undefined && !reserved.has(preferred) ? preferred : nextOutputIndex;
+      reserved.add(slot);
+      nextOutputIndex = Math.max(nextOutputIndex, slot + 1);
+      return slot;
+    };
+    interface Part {
+      id: string;
+      index: number;
+      type: "message" | "reasoning";
+      text: string;
+      sealed?: ResponsesReasoningItem;
+    }
+    const parts = new Map<string, Part>();
+    function* openPart(type: Part["type"], upstreamIndex?: number): Generator<SseEvent, Part> {
+      const key = `${type}/${upstreamIndex ?? ""}`;
+      const existing = parts.get(key);
+      if (existing) return existing;
+      const index = allocate(upstreamIndex);
+      const id = `${type === "message" ? "msg" : "rs"}_${meta.responseId}_${index}`;
+      const part = { id, index, type, text: "" };
+      parts.set(key, part);
+      yield {
+        event: "response.output_item.added",
+        data: JSON.stringify({
+          type: "response.output_item.added", output_index: index,
+          item: type === "message"
+            ? { id, type, role: "assistant", status: "in_progress", content: [] }
+            : { id, type, summary: [] },
+        }),
+      };
+      return part;
+    }
     const toolItems = new Map<string, { itemId: string; outputIndex: number; name: string }>();
-    const completedOutputs: Record<string, unknown>[] = [];
+    const completedOutputs = new Map<number, WireItem>();
     let latestUsage: TokenUsage | undefined;
 
     for await (const event of events) {
       switch (event.type) {
-        case "thinking_delta": {
-          if (event.thinking.length === 0) {
-            break;
+        case "responses_reasoning": {
+          if (!meta.includeEncryptedReasoning || !event.state.scope.trim()) break;
+          for (const item of event.state.items) {
+            const unindexed = parts.get("reasoning/");
+            const part = unindexed && !unindexed.sealed && unindexed.index === item.outputIndex
+              ? unindexed : yield* openPart("reasoning", item.outputIndex);
+            part.sealed = item;
           }
-          if (!reasoningItemId) {
-            reasoningItemId = `rs_${meta.responseId}`;
-            reasoningOutputIndex = nextOutputIndex;
-            nextOutputIndex += 1;
-            yield {
-              event: "response.output_item.added",
-              data: JSON.stringify({
-                type: "response.output_item.added",
-                output_index: reasoningOutputIndex,
-                item: { id: reasoningItemId, type: "reasoning", summary: [] },
-              }),
-            };
-          }
-          reasoningBuffer += event.thinking;
-          yield {
-            event: "response.reasoning_summary_text.delta",
-            data: JSON.stringify({
-              type: "response.reasoning_summary_text.delta",
-              item_id: reasoningItemId,
-              output_index: reasoningOutputIndex,
-              summary_index: 0,
-              delta: event.thinking,
-            }),
-          };
           break;
         }
-
+        case "thinking_delta":
         case "text_delta": {
-          if (event.text.length === 0) {
-            break;
-          }
-          if (!textItemId) {
-            textItemId = `msg_${meta.responseId}`;
-            textOutputIndex = nextOutputIndex;
-            nextOutputIndex += 1;
-            yield {
-              event: "response.output_item.added",
-              data: JSON.stringify({
-                type: "response.output_item.added",
-                output_index: textOutputIndex,
-                item: {
-                  id: textItemId,
-                  type: "message",
-                  role: "assistant",
-                  status: "in_progress",
-                  content: [],
-                },
-              }),
-            };
-          }
-          textBuffer += event.text;
+          const thinking = event.type === "thinking_delta";
+          const delta = thinking ? event.thinking : event.text;
+          if (!delta) break;
+          const part = yield* openPart(thinking ? "reasoning" : "message", event.outputIndex);
+          part.text += delta;
+          const type = thinking ? "response.reasoning_summary_text.delta" : "response.output_text.delta";
           yield {
-            event: "response.output_text.delta",
+            event: type,
             data: JSON.stringify({
-              type: "response.output_text.delta",
-              item_id: textItemId,
-              output_index: textOutputIndex,
-              content_index: 0,
-              delta: event.text,
+              type, item_id: part.id, output_index: part.index, delta,
+              ...(thinking ? { summary_index: 0 } : { content_index: 0 }),
             }),
           };
           break;
         }
 
         case "tool_call_start": {
-          const outputIndex = nextOutputIndex;
-          nextOutputIndex += 1;
+          const outputIndex = allocate(event.index);
           const itemId = `fc_${event.id}`;
           toolItems.set(event.id, { itemId, outputIndex, name: event.name });
           yield {
@@ -1626,7 +1830,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             arguments: event.argumentsJson,
             status: "completed",
           };
-          completedOutputs.push(completedItem);
+          completedOutputs.set(entry.outputIndex, completedItem);
           yield {
             event: "response.function_call_arguments.done",
             data: JSON.stringify({
@@ -1653,38 +1857,17 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         }
 
         case "done": {
-          if (reasoningItemId) {
-            const item = {
-              id: reasoningItemId,
-              type: "reasoning",
-              summary: [{ type: "summary_text", text: reasoningBuffer }],
-            };
-            completedOutputs.unshift(item);
+          for (const part of [...parts.values()].sort((a, b) => a.index - b.index)) {
+            const item = part.type === "message"
+              ? { id: part.id, type: part.type, role: "assistant", status: "completed",
+                  content: [{ type: "output_text", text: part.text }] }
+              : part.sealed
+                ? { id: part.id, ...wireReasoning(part.sealed) }
+                : { id: part.id, type: part.type, summary: [{ type: "summary_text", text: part.text }] };
+            completedOutputs.set(part.index, item);
             yield {
               event: "response.output_item.done",
-              data: JSON.stringify({
-                type: "response.output_item.done",
-                output_index: reasoningOutputIndex,
-                item,
-              }),
-            };
-          }
-          if (textItemId) {
-            const item = {
-              id: textItemId,
-              type: "message",
-              role: "assistant",
-              status: "completed",
-              content: [{ type: "output_text", text: textBuffer }],
-            };
-            completedOutputs.push(item);
-            yield {
-              event: "response.output_item.done",
-              data: JSON.stringify({
-                type: "response.output_item.done",
-                output_index: textOutputIndex,
-                item,
-              }),
+              data: JSON.stringify({ type: "response.output_item.done", output_index: part.index, item }),
             };
           }
           const usage = event.usage ?? latestUsage;
@@ -1700,7 +1883,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
                 status: isIncomplete ? "incomplete" : "completed",
                 ...(isIncomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
                 model: meta.model,
-                output: completedOutputs,
+                output: [...completedOutputs].sort(([a], [b]) => a - b).map(([, item]) => item),
                 ...(usage
                   ? {
                       usage: {
@@ -1743,8 +1926,10 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     response: CollectedResponse,
     meta: OutboundEncodeMeta,
   ): Record<string, unknown> {
-    const output: Record<string, unknown>[] = [];
-    if (response.thinking.length > 0) {
+    const output: WireItem[] = [];
+    const state = meta.includeEncryptedReasoning ? response.message.responsesReasoning : undefined;
+    const includeItems = state?.scope.trim() && state.items.length;
+    if (!includeItems && response.thinking.length > 0) {
       output.push({
         id: `rs_${meta.responseId}`,
         type: "reasoning",
@@ -1776,7 +1961,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
       object: "response",
       status: response.stopReason === "max_tokens" ? "incomplete" : "completed",
       model: response.model ?? meta.model,
-      output,
+      output: includeItems && state ? orderedAssistantItems(output, state, new Set(), meta.responseId) : output,
       usage: {
         input_tokens: response.usage.input,
         output_tokens: response.usage.output,

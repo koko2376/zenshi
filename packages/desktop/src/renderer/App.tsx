@@ -4395,6 +4395,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   void executeSlashOrPrompt(prompt, []);
                 }}
                 streamChoreography={settings.appearance.streamChoreography ?? true}
+                keepWorkCollapsed={settings.appearance.keepWorkCollapsed === true}
                 reducedMotion={settings.appearance.reducedMotion}
                 mascotActive={(settings.appearance.mascotStyle ?? "obsidian") !== "off"}
                 streamerMode={settings.appearance.streamerMode === true}
@@ -4536,6 +4537,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                       void executeSlashOrPrompt(prompt, []);
                     }}
                     streamChoreography={settings.appearance.streamChoreography ?? true}
+                    keepWorkCollapsed={settings.appearance.keepWorkCollapsed === true}
                     reducedMotion={settings.appearance.reducedMotion}
                     mascotActive={false}
                   />
@@ -5093,7 +5095,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                           prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
                         );
                       })
-                      .catch(() => {});
+                      .catch((err: unknown) => showNotice(String(err)));
                   }
                 : undefined
             }

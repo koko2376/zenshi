@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import { startRpcServer } from "../src/rpc-server.js";
 import type { AgentSessionHandle } from "../src/sdk.js";
 
-function createFakeRpcHarness(defaultAutoCompact?: boolean) {
+function createFakeRpcHarness(
+  defaultAutoCompact?: boolean, onCreate?: () => Promise<void>, agentDefaults?: { subagentModel?: string; swarmModel?: string },
+) {
   const input = new PassThrough();
   const output = new PassThrough();
   const frames: Array<Record<string, unknown>> = [];
@@ -57,7 +59,7 @@ function createFakeRpcHarness(defaultAutoCompact?: boolean) {
   const server = startRpcServer({
     input,
     output,
-    defaultSessionOptions: defaultAutoCompact === undefined ? {} : { autoCompact: defaultAutoCompact },
+    defaultSessionOptions: { ...agentDefaults, ...(defaultAutoCompact !== undefined ? { autoCompact: defaultAutoCompact } : {}) },
     sessionFactory: async (opts) => {
       const sessionId = `sess_${sessionsCreated.length + 1}`;
       const record = {
@@ -67,6 +69,7 @@ function createFakeRpcHarness(defaultAutoCompact?: boolean) {
         swarmModel: opts.swarmModel,
       };
       sessionsCreated.push(record);
+      await onCreate?.();
 
       const handle = {
         sessionId,
@@ -203,6 +206,79 @@ describe("Issues #113 and #106 — sidecar RPC server", () => {
     } finally {
       server.stop();
     }
+  });
+
+  it("#232 updates defaults during startup without overriding conversation pins or explicit inheritance", async () => {
+    const ready = Promise.withResolvers<void>();
+    const { server, call, sessionsCreated } = createFakeRpcHarness(undefined, () => ready.promise);
+    try {
+      const configure = (swarm: string, subagent: string) => call("router.configure", {
+        endpoints: [], groups: [{ id: "review", endpointIds: [] }], defaultSwarmModel: swarm,
+        defaultSubagentModel: subagent, delegationEndpointId: "old",
+      });
+      await configure("model/initial", "group/old");
+      const first = call("session.create", { group: "group/main" });
+      const second = call("session.create", { swarmModel: "inherit", subagentModel: "model/pin" });
+      const third = call("session.create", { swarmModel: "group/team" });
+      expect(sessionsCreated).toHaveLength(3);
+      await configure("auto/solver", "review");
+      ready.resolve();
+      for (const reply of await Promise.all([first, second, third])) expect(reply.error).toBeUndefined();
+      const [global, main, pinned] = sessionsCreated;
+      expect(global).toMatchObject({ swarmModel: "auto/solver", subagentModel: "review" });
+      expect(main).toMatchObject({ swarmModel: undefined, subagentModel: "model/pin" });
+      expect(pinned).toMatchObject({ swarmModel: "group/team", subagentModel: "review" });
+      await call("session.setAgentModels", { sessionId: pinned!.sessionId, swarmModel: null });
+      expect(pinned!.swarmModel).toBe("auto/solver");
+      await configure("review", "auto/fast");
+      expect(global).toMatchObject({ swarmModel: "review", subagentModel: "auto/fast" });
+      expect(main).toMatchObject({ swarmModel: undefined, subagentModel: "model/pin" });
+      expect(pinned).toMatchObject({ swarmModel: "review", subagentModel: "auto/fast" });
+      await configure("inherit", "");
+      expect(global).toMatchObject({ swarmModel: undefined, subagentModel: "model/old" });
+      expect(pinned!.swarmModel).toBeUndefined();
+    } finally {
+      ready.resolve();
+      await server.stop();
+    }
+  });
+
+  it("#232 preserves per-create default snapshots across a reset without leaking them to another session", async () => {
+    const { server, call, sessionsCreated } = createFakeRpcHarness();
+    try {
+      await call("session.create", { defaultSwarmModel: "auto/solver", defaultSubagentModel: "model/reviewer" });
+      await call("session.create", { delegationEndpointId: "old" });
+      const [first, second] = sessionsCreated;
+      expect(first).toMatchObject({ swarmModel: "auto/solver", subagentModel: "model/reviewer" });
+      expect(second).toMatchObject({ swarmModel: "model/old", subagentModel: "model/old" });
+      for (const { sessionId } of sessionsCreated) {
+        await call("session.setAgentModels", { sessionId, swarmModel: "inherit", subagentModel: "group/team" });
+        await call("session.setAgentModels", { sessionId, swarmModel: "", subagentModel: null });
+      }
+      expect(first).toMatchObject({ swarmModel: "auto/solver", subagentModel: "model/reviewer" });
+      expect(second).toMatchObject({ swarmModel: "model/old", subagentModel: "model/old" });
+      await call("router.configure", { endpoints: [], groups: [], defaultSwarmModel: "model/new" });
+      expect(first).toMatchObject({ swarmModel: "model/new", subagentModel: "model/reviewer" });
+      expect(second).toMatchObject({ swarmModel: "model/new", subagentModel: "model/old" });
+    } finally { await server.stop(); }
+  });
+
+  it("#232 preserves raw host choices, bypasses them for follow-main and rejects malformed sparse edits", async () => {
+    const host = { subagentModel: "vendor/subagent", swarmModel: "vendor/worker" };
+    const { server, call, sessionsCreated } = createFakeRpcHarness(undefined, undefined, host);
+    try {
+      await call("session.create", { swarmModel: "inherit" });
+      const first = sessionsCreated[0]!;
+      const sessionId = first.sessionId;
+      expect(first).toMatchObject({ subagentModel: "vendor/subagent", swarmModel: undefined });
+      await call("session.setAgentModels", { sessionId, swarmModel: null });
+      expect(first).toMatchObject(host);
+      const failure = await call("session.setAgentModels", { sessionId, subagentModel: "model/run", swarmModel: false });
+      expect(failure.error).toMatchObject({ code: -32602 });
+      expect(first).toMatchObject(host);
+      await call("router.configure", { endpoints: [], groups: [], defaultSwarmModel: "exclusive" });
+      expect(first.swarmModel).toBe("model/exclusive");
+    } finally { await server.stop(); }
   });
 
   it("Issue #106: delegationEndpointId propagates to existing and new sessions while respecting overrides", async () => {

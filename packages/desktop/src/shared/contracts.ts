@@ -2053,6 +2053,7 @@ export interface AppearanceSettings {
   readonly mascotStyle?: MascotCompanionStyle;
   readonly smoothCaret?: boolean;
   readonly streamChoreography?: boolean;
+  readonly keepWorkCollapsed?: boolean;
   readonly autoMemory?: boolean;
   readonly autoCompact?: boolean;
   readonly shareAgentsAcrossSessions?: boolean;

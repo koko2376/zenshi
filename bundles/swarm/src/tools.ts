@@ -108,7 +108,7 @@ export const SWARM_TOOL_SCHEMA: SwarmToolSchema = {
       reasoningEffort: {
         type: "string",
         enum: ["none", "low", "medium", "high", "xhigh", "max"],
-        description: "Optional reasoning effort override for action='add' (does not change model).",
+        description: "For add or model. Omit model to change only effort. Use name='all' to target workers without the coordinator.",
       },
       all: {
         type: "boolean",
@@ -306,6 +306,9 @@ export function createSwarmTool(
                 ? workspaceRaw
                 : "inherit";
             const rawEffort = asOptionalString(args.reasoningEffort);
+            if (args.reasoningEffort !== undefined && !isSwarmReasoningEffort(rawEffort)) {
+              return { content: "Invalid reasoning effort.", isError: true };
+            }
             const reasoningEffort: SwarmReasoningEffort | undefined = isSwarmReasoningEffort(rawEffort)
               ? rawEffort
               : undefined;
@@ -333,7 +336,8 @@ export function createSwarmTool(
             const name = asOptionalString(args.name);
             const brief = asOptionalString(args.brief);
             const tasks = asOptionalStringArray(args.tasks);
-            if (!name || (action === "continue" && (!brief || args.tasks !== undefined)) ||
+            const hasTasks = args.tasks != null && (!tasks || tasks.length > 0);
+            if (!name || (action === "continue" && (!brief || hasTasks || (asOptionalInteger(args.n) ?? 0) > 1)) ||
                 (action === "queue" && (!tasks?.length || tasks.some((task) => !task.trim())))) {
               return {
                 content: action === "continue"
@@ -346,7 +350,13 @@ export function createSwarmTool(
             const assignments = action === "continue" ? [brief!] : tasks!.map((task) =>
               brief ? `${brief}\nSlice target: ${task.trim()}` : task.trim(),
             );
-            const result = await runtime.queueWork(name, assignments, caller, action === "continue");
+            const model = asOptionalString(args.model);
+            const effort = asOptionalString(args.reasoningEffort);
+            if (effort && !isSwarmReasoningEffort(effort)) return { content: "Invalid reasoning effort.", isError: true };
+            const override = action === "continue" && (model || effort)
+              ? { ...(model ? { model } : {}), ...(isSwarmReasoningEffort(effort) ? { reasoningEffort: effort } : {}) }
+              : undefined;
+            const result = await runtime.queueWork(name, assignments, caller, action === "continue", override);
             const { accepted, duplicates, work } = result;
             return {
               content: JSON.stringify({ accepted, duplicates, pending: work.pending.length, blocked: work.blocked }),
@@ -356,19 +366,21 @@ export function createSwarmTool(
           }
           case "model": {
             const model = asOptionalString(args.model);
-            if (!model) {
-              return { content: "Action 'model' requires a non-empty 'model'.", isError: true };
+            const rawEffort = asOptionalString(args.reasoningEffort);
+            const effort = isSwarmReasoningEffort(rawEffort) ? rawEffort : undefined;
+            if (args.reasoningEffort !== undefined && !effort) {
+              return { content: "Invalid reasoning effort.", isError: true };
+            }
+            if (!model && !effort) {
+              return { content: "Action 'model' requires a model or reasoning effort.", isError: true };
             }
             const updated = await runtime.switchModel(
-              asOptionalString(args.name),
-              model,
-              undefined,
-              caller,
+              asOptionalString(args.name), model, undefined, caller, effort,
             );
             return {
               content: JSON.stringify(updated, null, 2),
               isError: false,
-              metadata: { updated: updated.map((m) => m.name), model },
+              metadata: { updated: updated.map((m) => m.name), ...(model ? { model } : {}), ...(effort ? { reasoningEffort: effort } : {}) },
             };
           }
           case "kill": {

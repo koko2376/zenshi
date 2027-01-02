@@ -11,7 +11,7 @@
  * `AccountPool`, and optional `SecretMasker` to any upstream dialect.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -156,6 +156,8 @@ export class LocalGateway {
   private readonly maxBodyBytes: number;
   private server: Server | undefined;
   private boundAddress: LocalGatewayAddress | undefined;
+  // Only an item previously issued through this gateway may return to its upstream route.
+  private readonly reasoningReceipts = new Map<string, string>();
 
   constructor(options: LocalGatewayOptions) {
     this.router = options.router;
@@ -216,6 +218,7 @@ export class LocalGateway {
     const server = this.server;
     this.server = undefined;
     this.boundAddress = undefined;
+    this.reasoningReceipts.clear();
     if (!server) {
       return;
     }
@@ -289,9 +292,17 @@ export class LocalGateway {
     }
 
     const inboundTranslator = getTranslator(matched.dialect);
+    const includeEncryptedReasoning = matched.dialect === "openai-responses" &&
+      typeof jsonBody === "object" && jsonBody !== null && "include" in jsonBody &&
+      Array.isArray(jsonBody.include) && jsonBody.include.includes("reasoning.encrypted_content");
+    const receipt = (content: string) => createHash("sha256").update(content).digest("hex");
+    const receipts = this.reasoningReceipts;
     let irRequest;
     try {
       irRequest = inboundTranslator.decodeRequest(jsonBody, {
+        ...(matched.dialect === "openai-responses" ? {
+          resolveReasoningScope: (content: string) => receipts.get(receipt(content)),
+        } : {}),
         ...(matched.modelFromPath !== undefined ? { model: matched.modelFromPath } : {}),
         ...(matched.forceStream !== undefined ? { stream: matched.forceStream } : {}),
       });
@@ -320,10 +331,26 @@ export class LocalGateway {
         : irRequest.stream === true;
 
     try {
-      const eventStream = this.router.stream(irRequest, {
+      const upstream = this.router.stream(irRequest, {
         signal: abortController.signal,
         ...(this.secretMasker !== undefined ? { secretMasker: this.secretMasker } : {}),
       });
+
+      const eventStream = (async function* () {
+        for await (const event of upstream) {
+          if (event.type === "responses_reasoning") {
+            if (!includeEncryptedReasoning) continue;
+            for (const item of event.state.items) {
+              const key = receipt(item.encryptedContent);
+              const prior = receipts.get(key);
+              // A duplicate from multiple issuers is ambiguous. Fail closed on replay.
+              receipts.set(key, prior !== undefined && prior !== event.state.scope ? "" : event.state.scope);
+              if (receipts.size > 2048) receipts.delete(receipts.keys().next().value!);
+            }
+          }
+          yield event;
+        }
+      })();
 
       if (!wantsStream) {
         const collected = await collectStreamResponse(eventStream);
@@ -339,7 +366,7 @@ export class LocalGateway {
         }
         const payload = inboundTranslator.encodeJsonResponse(collected, {
           model: collected.model ?? irRequest.model,
-          responseId,
+          responseId, includeEncryptedReasoning,
         });
         writeJson(res, 200, payload);
         return;
@@ -379,8 +406,9 @@ export class LocalGateway {
         "x-zenshi-request-id": responseId,
       });
 
+      const firstEvent = first.value;
       async function* replayEvents() {
-        yield first.value;
+        yield firstEvent;
         while (true) {
           const next = await iterator.next();
           if (next.done) {
@@ -392,7 +420,7 @@ export class LocalGateway {
 
       const encodedSse = inboundTranslator.encodeStream(replayEvents(), {
         model: resolvedModel,
-        responseId,
+        responseId, includeEncryptedReasoning,
       });
 
       for await (const sseEvent of encodedSse) {

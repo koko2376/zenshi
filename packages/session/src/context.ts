@@ -28,6 +28,7 @@ export interface SessionBranchSource {
 export interface ContextMessage {
   readonly role: MessageRole;
   readonly content: readonly MessageContentPart[];
+  readonly responsesReasoning?: MessageEntry["responsesReasoning"];
   readonly toolCalls?: readonly ToolCallRecord[];
   readonly toolCallId?: string;
   readonly toolName?: string;
@@ -49,6 +50,8 @@ export interface BuildSessionContextOptions {
    * Whether to preserve `thinking` content parts in reconstructed assistant messages (default: `true`).
    */
   readonly includeThinking?: boolean;
+  /** Opt in only when preparing a model request. RPC and transcript consumers use the default. */
+  readonly includeResponsesReasoning?: boolean;
   /**
    * Optional deterministic formatter for rendering a `CompactionEntry` into message text.
    * Must remain pure and timestamp-free to preserve upstream KV prompt caching.
@@ -222,7 +225,15 @@ export function buildSessionContext(
   }
 
   for (const msgEntry of activeMessages) {
-    rawMessages.push(projectMessageEntryToContext(msgEntry, includeThinking));
+    const message = projectMessageEntryToContext(msgEntry, includeThinking);
+    if (msgEntry.role === "assistant" && msgEntry.responsesReasoning) {
+      if (options.includeResponsesReasoning) {
+        rawMessages.push({ ...message, responsesReasoning: structuredClone(msgEntry.responsesReasoning) });
+        continue;
+      }
+      if (!message.content.length && !message.toolCalls?.length) continue;
+    }
+    rawMessages.push(message);
   }
 
   const messages = repairToolCallPairing(rawMessages);
@@ -259,10 +270,16 @@ export function serializeContextForCacheCheck(
   messages: readonly ContextMessage[],
   systemPrefix?: string,
 ): string {
+  // Cache diagnostics need to detect changes without printing the opaque payload.
+  const projected = messages.map((message) => {
+    if (!message.responsesReasoning) return message;
+    const { responsesReasoning, ...visible } = message;
+    return { ...visible, replayHash: computePrefixHash(canonicalJsonStringify(responsesReasoning)) };
+  });
   if (systemPrefix !== undefined) {
-    return canonicalJsonStringify({ systemPrefix, messages });
+    return canonicalJsonStringify({ systemPrefix, messages: projected });
   }
-  return canonicalJsonStringify(messages);
+  return canonicalJsonStringify(projected);
 }
 
 /**

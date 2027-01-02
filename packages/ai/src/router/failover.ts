@@ -15,6 +15,7 @@ import {
   estimateUsageCostUsd,
   type GenerationRequest,
   type ReasoningEffort,
+  type ResponsesReasoningState,
   type StreamErrorInfo,
   type StreamEvent,
   type TokenUsage,
@@ -28,6 +29,7 @@ import {
   CLIENT_CLOCK_SLEEP_TOOL_NAME,
   hasClientClockTool,
   isReasoningValidationError,
+  pollBackgroundResponse,
   type ResponsesDecodeStreamContext,
   type ResponsesPersistentRejectKind,
 } from "../translators/openai-responses.js";
@@ -38,6 +40,10 @@ import {
   preserveReasoningOnCompat,
   type EffortRetry,
 } from "./effort-retry.js";
+import { mergeResponsesReasoning, responsesScope } from "../responses-reasoning.js";
+import {
+  cleanResponsesDiagnostic, protectResponsesInput, rejectedReplayField, responsesValidationText, type ReplayRetry,
+} from "./responses-replay.js";
 import { noEligibleKeyMessage } from "./key-model-access.js";
 import {
   hasModelAccess,
@@ -808,6 +814,8 @@ export async function* executeWithFailover(
   const MAX_COMPACTIONS_PER_REQ = 2;
   const triedKeysByEndpoint = new Map<string, Set<string>>();
   const compatFallbacks = new Map<string, "basic" | "full">();
+  const omittedIncludes = new Set<string>();
+  const omittedHistories = new Set<string>();
   const effortRetries = new Map<string, EffortRetry>();
   const omitBackgroundUsed = new Set<string>();
   const clientClockUsed = new Set<string>();
@@ -1027,6 +1035,10 @@ export async function* executeWithFailover(
     let persistentReject: ResponsesPersistentRejectKind = null;
     const effortRetry = effortRetries.get(endpoint.id);
     let effortReject: ReturnType<typeof planEffortRetry>;
+    let replayReject: ReplayRetry | "stop" | undefined;
+    let replayScope: string | undefined;
+    let replayBody: unknown;
+    let pendingReasoning: ResponsesReasoningState | undefined;
     const usingClientClock = endpoint.dialect === "openai-responses" && !ordinaryRequest &&
       (mode === "client-clock" || clientClockUsed.has(endpoint.id));
 
@@ -1065,7 +1077,14 @@ export async function* executeWithFailover(
         runtimeAuth.headers || explicitAuthHeader || Object.keys(compatHeaders).length > 0
           ? { ...runtimeAuth.headers, ...explicitAuthHeader, ...compatHeaders }
           : undefined;
+      if (endpoint.dialect === "openai-responses") {
+        // Store only the digest. A different issuer, model or account must never receive these items.
+        replayScope = responsesScope(runtimeAuth.baseUrl, wireModel,
+          JSON.stringify([endpoint.id, entry?.id, acquiredApiKey, endpointWithKey.headers ?? {}]));
+      }
       const encodeContext = {
+        ...(replayScope ? { responsesScope: replayScope, omitEncryptedReasoning: omittedIncludes.has(replayScope),
+          omitReasoningReplay: omittedHistories.has(replayScope) } : {}),
         baseUrl: runtimeAuth.baseUrl,
         model: wireModel,
         ...(endpoint.reasoningEfforts !== undefined ? { reasoningEfforts: endpoint.reasoningEfforts } : {}),
@@ -1082,8 +1101,12 @@ export async function* executeWithFailover(
       let finalUrl = outboundReq.url;
       let finalHeaders = applyDefaultClientIdentityHeaders(outboundReq.headers);
       let finalBody: unknown = outboundReq.body;
+      let sameIssuer = true;
 
       if (options.onBeforeSendRequest) {
+        const protectedInput = replayScope ? protectResponsesInput(outboundReq.body) : undefined;
+        if (protectedInput) finalBody = protectedInput.visible;
+        const originalHeaders = finalHeaders;
         const sessionIdMeta =
           typeof request.metadata?.["sessionId"] === "string"
             ? request.metadata["sessionId"]
@@ -1126,7 +1149,16 @@ export async function* executeWithFailover(
         if (typeof hookOutcome?.url === "string" && hookOutcome.url.trim().length > 0) {
           finalUrl = hookOutcome.url.trim();
         }
+        if (replayScope) {
+          const identity = (headers: Record<string, string>) => Object.entries(headers)
+            .filter(([key]) => /^(?:authorization|x-api-key|api-key|openai-organization|openai-project|chatgpt-account-id|host)$/i.test(key))
+            .map(([key, value]) => [key.toLowerCase(), value]).sort();
+          sameIssuer = finalUrl === outboundReq.url && isRecord(finalBody) && finalBody.model === wireModel &&
+            JSON.stringify(identity(originalHeaders)) === JSON.stringify(identity(finalHeaders));
+          if (sameIssuer && protectedInput) finalBody = protectedInput.restore(finalBody);
+        }
       }
+      if (replayScope) replayBody = finalBody;
 
       const classifyPersistentError = (error: StreamErrorInfo): ResponsesPersistentRejectKind => {
         if (!request.persistentReasoning) return null;
@@ -1150,6 +1182,12 @@ export async function* executeWithFailover(
       };
 
       const classifyRejection = (error: StreamErrorInfo, message = error.message): void => {
+        if (replayScope) {
+          message = responsesValidationText(message);
+          error = { ...error, message };
+          replayReject = rejectedReplayField(error, finalBody);
+          if (replayReject) return;
+        }
         persistentReject = classifyPersistentError(error);
         if (!persistentReject && !sanitizedReq.persistentReasoning &&
             sanitizedReq.reasoningEffort && sanitizedReq.reasoningEffort !== "none") {
@@ -1161,10 +1199,13 @@ export async function* executeWithFailover(
         method: outboundReq.method,
         headers: finalHeaders,
         body: JSON.stringify(finalBody),
+        ...(replayScope && isRecord(finalBody) && Array.isArray(finalBody.input) && finalBody.input.some((item) =>
+          isRecord(item) && item.type === "reasoning" && item.encrypted_content) ? { redirect: "error" as const } : {}),
         signal: attemptController.signal,
       });
 
       const response = await (compacting ? abortable(pendingResponse, attemptController.signal) : pendingResponse);
+      if (replayScope && response.redirected) sameIssuer = false;
       const responseNow = pool.now();
       pool.recordQuotaWindow(
         endpoint.id,
@@ -1173,16 +1214,18 @@ export async function* executeWithFailover(
 
       if (!response.ok) {
         const body = response.text().catch(() => "");
-        const bodyText = await (compacting ? abortable(body, attemptController.signal) : body);
+        const rawBody = await (compacting ? abortable(body, attemptController.signal) : body);
+        const bodyText = replayScope ? cleanResponsesDiagnostic(rawBody, finalBody) : rawBody;
         attemptError = classifyHttpFailure(response.status, bodyText, response.headers, responseNow);
         // Keep the public error concise, but a structured enum can follow a long validation message.
         classifyRejection(attemptError, bodyText);
       } else {
         const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
         const decodeCtx: ResponsesDecodeStreamContext = {
+          ...(replayScope ? { responsesScope: sameIssuer ? replayScope : "" } : {}),
           model: endpoint.model,
           ...(endpoint.pricing !== undefined ? { pricing: endpoint.pricing } : {}),
-          ...(endpoint.dialect === "openai-responses" &&
+          ...(endpoint.dialect === "openai-responses" && sameIssuer &&
           sanitizedReq.persistentReasoning &&
           !usingClientClock
             ? {
@@ -1201,12 +1244,15 @@ export async function* executeWithFailover(
         if (isBufferedJson) {
           const body = response.json();
           const jsonBody: unknown = await (compacting ? abortable(body, attemptController.signal) : body);
-          const decodedEvents = translator.decodeJsonResponse(jsonBody, decodeCtx);
-          eventStream = (async function* () {
-            for (const ev of decodedEvents) {
-              yield ev;
-            }
-          })();
+          if (decodeCtx.persistentReasoning && decodeCtx.baseUrl && isRecord(jsonBody) &&
+              (jsonBody.status === "queued" || jsonBody.status === "in_progress") &&
+              typeof jsonBody.id === "string" && jsonBody.id.trim()) {
+            eventStream = pollBackgroundResponse({ ...decodeCtx, baseUrl: decodeCtx.baseUrl, responseId: jsonBody.id,
+              ...(Array.isArray(jsonBody.output) ? { initialOutput: jsonBody.output } : {}) });
+          } else {
+            const decodedEvents = translator.decodeJsonResponse(jsonBody, decodeCtx);
+            eventStream = (async function* () { yield* decodedEvents; })();
+          }
         } else {
           const rawSseStream = parseSseStream(response.body, {
             signal: attemptController.signal,
@@ -1222,14 +1268,28 @@ export async function* executeWithFailover(
           eventStream = translator.decodeStream(livenessSseStream, decodeCtx);
         }
 
-        for await (const event of eventStream) {
+        for await (const incoming of eventStream) {
+          // An interrupted or failed attempt must not publish private state to a later route.
+          if (incoming.type === "responses_reasoning") {
+            if (sameIssuer && incoming.state.scope === replayScope && !compacting) {
+              pendingReasoning = mergeResponsesReasoning(pendingReasoning, incoming.state);
+            }
+            continue;
+          }
+          const event = replayScope && incoming.type === "error"
+            ? { ...incoming, error: {
+                ...incoming.error,
+                code: cleanResponsesDiagnostic(incoming.error.code, finalBody),
+                message: cleanResponsesDiagnostic(incoming.error.message, finalBody),
+              } }
+            : incoming;
           if (event.type === "error") {
             const allowMidStreamRecovery = Boolean(
               retryPolicy && retryPolicy.mode !== "off",
             );
             classifyRejection(event.error);
             // Capability negotiation must never replay output, even under infinite retries.
-            const canRecoverStreamError = persistentReject !== null || effortReject !== undefined
+            const canRecoverStreamError = replayReject !== undefined || persistentReject !== null || effortReject !== undefined
               ? !hasCommittedOutput && !hasEmittedToolCall
               : (!hasEmittedToolCall || allowMidStreamRecovery) &&
                 (!hasCommittedOutput || allowMidStreamRecovery) &&
@@ -1354,6 +1414,10 @@ export async function* executeWithFailover(
             if (draft && (event.stopReason === "end_turn" || event.stopReason === "stop_sequence")) {
               yield* draft;
             }
+            if (pendingReasoning?.items.length && event.stopReason !== "error" && event.stopReason !== "cancelled" &&
+                event.stopReason !== "content_filter") {
+              yield { type: "responses_reasoning", state: pendingReasoning };
+            }
             yield event;
             return;
           }
@@ -1375,6 +1439,7 @@ export async function* executeWithFailover(
     } catch (err) {
       const effectiveErr = timeoutError ?? err;
       attemptError = classifyThrownFailure(effectiveErr, callerSignal);
+      if (replayScope) attemptError = { ...attemptError, message: cleanResponsesDiagnostic(attemptError.message, replayBody) };
     } finally {
       clearAllTimers();
       callerSignal?.removeEventListener("abort", onCallerAbort);
@@ -1387,7 +1452,7 @@ export async function* executeWithFailover(
       );
       pool.markRequestEnd(endpoint.id);
       // Set cooldown before waking waiters or emitting final activity for this key.
-      if (attemptError && attemptError.code !== "ABORTED" && !persistentReject && !effortReject &&
+      if (attemptError && attemptError.code !== "ABORTED" && !replayReject && !persistentReject && !effortReject &&
           !(ordinaryRequest && (attemptError.statusCode === 400 || attemptError.statusCode === 422)) &&
           !(!hasCommittedOutput && !compatFallbacks.has(endpoint.id) && isCompatPayloadReject(attemptError))) {
         pool.recordFailure(endpoint.id, {
@@ -1407,13 +1472,26 @@ export async function* executeWithFailover(
 
       // Negotiate only before output. Each change removes a rejected capability
       // while preserving the endpoint, account and configured ordinary effort.
-      if ((persistentReject || effortReject) && callerSignal?.aborted) {
+      if ((persistentReject || effortReject || replayReject) && callerSignal?.aborted) {
         const error = classifyThrownFailure(callerSignal.reason, callerSignal);
         telemetry.emit("route:error", { reqId, error: error.message, timestamp: pool.now() });
         yield { type: "error", error };
         return;
       }
-      if (effortReject === "stop") {
+      if (replayScope && replayReject && replayReject !== "stop" && !hasCommittedOutput && !hasEmittedToolCall) {
+        const disabled = replayReject === "include" ? omittedIncludes : omittedHistories;
+        if (!disabled.has(replayScope)) {
+          disabled.add(replayScope);
+          telemetry.emit("route:hop", {
+            reqId, fromNode: endpoint.id, toNode: endpoint.id,
+            reason: `compat_retry:responses_${replayReject}`, timestamp: pool.now(),
+          });
+          compatRetryKey = acquiredApiKey;
+          attemptIdx -= 1;
+          continue;
+        }
+      }
+      if (replayReject || effortReject === "stop") {
         telemetry.emit("route:error", { reqId, error: attemptError.message, timestamp: pool.now() });
         yield { type: "error", error: { ...attemptError, retryable: false } };
         return;

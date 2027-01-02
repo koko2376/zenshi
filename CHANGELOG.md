@@ -3,6 +3,18 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.51] - 2027-01-02
+
+### Added
+- Choose swarm and subagent models by provider name and model shorthand. Inspect available routes and reasoning levels before assigning work. Change the effort for a worker group without changing its model (#228).
+- Keep work details collapsed while a reply is streaming with an optional Appearance setting. Expand any step when needed (#230).
+
+### Fixed
+- Swarm member lists and board updates identify the provider and model when available (#229).
+- A corrected worker route can resume an assignment that failed to start. Single-worker continuations accept empty batch defaults (#231).
+- Explicit assignments take precedence over the conversation’s swarm choice, then global worker defaults. Keep changes made during session startup (#232).
+- Responses API: preserve encrypted reasoning across tool calls and reopened conversations on the original route. Handle unsupported replay and persistent options independently, before any output is committed.
+
 ## [0.1.50] - 2027-01-02
 
 ### Added

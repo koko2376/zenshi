@@ -15,7 +15,7 @@ import type {
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
 import { redactForStreamerMode } from "../../lib/streamer-redact.js";
-import { formatModelDisplayName } from "../../lib/model-display.js";
+import { modelDisplay, safeModelLabel, subagentModelDisplay } from "../../lib/model-display.js";
 import { delegationOptions } from "../../lib/delegation.js";
 import { StatusRing } from "../chrome/TitleBar.js";
 
@@ -110,12 +110,16 @@ export function SubagentsTab({
     return () => window.clearInterval(id);
   }, [totals.running]);
 
+  const modelLabels = useMemo(() => new Map(subagents.map((sub) => [
+    sub, subagentModelDisplay(sub, endpoints, routingGroups, isZh),
+  ])), [subagents, endpoints, routingGroups, isZh]);
+
   const groupedBySession = useMemo(() => {
     const q = query.trim().toLowerCase();
     const filtered = subagents.filter((sub) => {
       if (statusFilter !== "all" && sub.status !== statusFilter) return false;
       if (!q) return true;
-      return `${sub.name} ${sub.role} ${sub.model} ${sub.summary}`.toLowerCase().includes(q);
+      return `${sub.name} ${sub.role} ${sub.model} ${modelLabels.get(sub)?.title} ${sub.summary}`.toLowerCase().includes(q);
     });
 
     const map = new Map<string, SubagentItem[]>();
@@ -125,7 +129,7 @@ export function SubagentsTab({
       else map.set(sub.parentSessionId, [sub]);
     }
     return [...map.entries()];
-  }, [subagents, statusFilter, query]);
+  }, [subagents, statusFilter, query, modelLabels]);
 
   const toggleSession = (sessionId: string): void => {
     setCollapsedSessions((prev) => ({ ...prev, [sessionId]: !prev[sessionId] }));
@@ -178,7 +182,11 @@ export function SubagentsTab({
               <option value="">{isZh ? "子代理模型：全局设置" : "Model: Global default"}</option>
               <option value="inherit">{t("subagents.modelFollowMain")}</option>
               {delegationOptions(routingGroups, endpoints, "subagent", isZh, activeSubagentModel).map((item) => (
-                <option key={item.value} value={item.value}>{item.label}</option>
+                <option key={item.value} value={item.value}>
+                  {item.value.startsWith("model/") && endpoints.some((ep) => ep.enabled && `model/${ep.id}` === item.value)
+                    ? modelDisplay(item.value, endpoints, routingGroups, isZh).combined
+                    : safeModelLabel(item.label) ?? "—"}
+                </option>
               ))}
             </select>
             <select
@@ -279,6 +287,7 @@ export function SubagentsTab({
                               )
                             : 0;
                         const showingInline = expandedTranscriptId === sub.id;
+                        const model = modelLabels.get(sub)!;
 
                         return (
                           <div
@@ -307,24 +316,14 @@ export function SubagentsTab({
                                     {t(`subagents.status.${sub.status}`)}
                                   </span>
                                 </div>
-                                <div className="mt-0.5 truncate text-[11px] text-zenshi-muted">
-                                  {sub.role} ·{" "}
+                                <div className="mt-0.5 flex min-w-0 flex-wrap items-baseline gap-x-1 text-[11px] text-zenshi-muted">
+                                  <span className="truncate">{sub.role} ·</span>
                                   <span
-                                    className="font-mono text-zenshi-fg-secondary"
-                                    title={
-                                      sub.requestedModel && sub.resolvedEndpointId
-                                        ? `${sub.requestedModel} → ${sub.resolvedEndpointId} (${sub.model})`
-                                        : sub.resolvedEndpointId
-                                          ? `${sub.resolvedEndpointId} (${sub.model})`
-                                          : sub.model
-                                    }
+                                    data-testid={`subagent-model-${sub.id}`}
+                                    className="min-w-0 truncate text-zenshi-fg-secondary"
+                                    title={redactForStreamerMode(model.title, streamerMode)}
                                   >
-                                    {formatModelDisplayName(sub.model, endpoints)}
-                                    {sub.resolvedEndpointId ? (
-                                      <span className="ml-1 text-[11px] text-zenshi-muted">
-                                        ({sub.resolvedEndpointId})
-                                      </span>
-                                    ) : null}
+                                    {redactForStreamerMode(model.label, streamerMode)}
                                   </span>
                                 </div>
                               </div>

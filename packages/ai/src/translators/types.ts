@@ -28,22 +28,35 @@ export interface EndpointAuthContext {
   readonly reasoningEfforts?: readonly ReasoningEffort[];
   /** A different optional field was rejected. Keep the selected effort during that retry. */
   readonly preserveReasoningOnCompat?: boolean;
+  /** Trusted issuer and wire model for stateless Responses replay. */
+  readonly responsesScope?: string;
+  /** The endpoint explicitly refused the encrypted-content include option. */
+  readonly omitEncryptedReasoning?: boolean;
+  /** The endpoint rejected previous Responses reasoning items. */
+  readonly omitReasoningReplay?: boolean;
   readonly pricing?: ModelPricing;
 }
 
 export interface DecodeStreamContext {
   readonly model?: string;
   readonly pricing?: ModelPricing;
+  readonly responsesScope?: string;
+  /** Direct translator callers may supply the endpoint instead of a router scope. */
+  readonly baseUrl?: string;
 }
 
 export interface InboundDecodeMeta {
   readonly model?: string;
   readonly stream?: boolean;
+  /** Only the gateway can attest the issuer of a previously returned item. */
+  readonly resolveReasoningScope?: (encryptedContent: string) => string | undefined;
 }
 
 export interface OutboundEncodeMeta {
   readonly model: string;
   readonly responseId: string;
+  /** Local Responses client explicitly requested reasoning.encrypted_content. */
+  readonly includeEncryptedReasoning?: boolean;
 }
 
 /**

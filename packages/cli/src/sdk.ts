@@ -58,6 +58,7 @@ import {
   type SessionTreeNode,
 } from "@zenshi/session";
 import { desktopInputGuard, isExternalDesktopInput } from "./desktop-input-guard.js";
+import { authoredSwarmSelection, type DelegationSelection } from "./delegation-models.js";
 import {
   buildPreApplyUnifiedDiff,
   createPostMutationDiagnosticsGuard,
@@ -3020,6 +3021,7 @@ export async function createAgentSession(
   let activeAuxiliaryEndpointId = options.auxiliaryEndpointId?.trim() || undefined;
   let currentSubagentModel = options.subagentModel?.trim() || undefined;
   let currentSwarmModel = options.swarmModel?.trim() || undefined;
+  let promptWorkerSelection: DelegationSelection | undefined;
   let currentSubagentReasoningEffort: ReasoningEffort | undefined = options.subagentReasoningEffort;
 
   // 1. Filesystem Checkpoints + `/plan` physical read-only turn lock + optional Lifecycle Hooks
@@ -3778,35 +3780,10 @@ export async function createAgentSession(
       getModel: () => currentModelLabel,
       getSubagentModel: () => currentSubagentModel,
       getSwarmModel: () => currentSwarmModel,
+      getPromptWorkerSelection: () => peerMessaging?.blocksInput ? undefined : promptWorkerSelection,
       getReasoningEffort: () => agentRef?.reasoningEffort,
       getSubagentReasoningEffort: () => currentSubagentReasoningEffort,
-      resolveSubagentModel: (rawModel) => {
-        if (!activeRouter) {
-          return { ok: true, executionModel: rawModel };
-        }
-        try {
-          const plan = activeRouter.resolveExplicitModelReference(rawModel, "subagent");
-          const primary = plan.candidates[0];
-          if (!primary) return { ok: false, error: `No eligible subagent route for "${rawModel}".` };
-          const isRegisteredGroup = activeRouter.pool.hasGroupReference(rawModel.trim());
-          const executionModel = isRegisteredGroup
-            ? plan.groupId
-            : plan.strategy === "direct" && primary
-              ? primary.id
-              : plan.groupId;
-          return {
-            ok: true,
-            executionModel,
-            ...(primary?.id !== undefined ? { resolvedEndpointId: primary.id } : {}),
-            ...(primary?.model !== undefined ? { resolvedModel: primary.model } : {}),
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-      },
+      getRouter: () => activeRouter,
       ...(options.maxParallelWorkers !== undefined
         ? { maxConcurrentWorkers: options.maxParallelWorkers }
         : {}),
@@ -4254,7 +4231,8 @@ export async function createAgentSession(
         `- ${info.keptEntryCount} recent message(s) immediately following the compaction summary were retained verbatim for continuity — continue seamlessly from them without repeating completed steps.`,
       );
     }
-    if (options.sessionFile) {
+    // The journal covers every branch and may contain private provider replay data.
+    if (options.sessionFile && !session.getEntries().some((e) => e.kind === "message" && e.responsesReasoning)) {
       const resolvedTranscript = path.resolve(cwd, options.sessionFile);
       if (fs.existsSync(resolvedTranscript)) {
         continuityLines.push(
@@ -4612,7 +4590,7 @@ export async function createAgentSession(
       let main = peers ? peers.modelRequest(req) : req;
       if (resumedCoordinator && !resumedCoordinator.signal.aborted && !peerMessaging?.blocksInput) {
         // Transient runtime context, never a new user message or an approval.
-        const note = "The swarm was resumed. Continue the interrupted assignment as @coordinator. Check the board and active work before dispatch. Workers resume automatically. Do not duplicate their tasks or redo completed actions. Respect existing permissions.";
+        const note = "The swarm was resumed. Continue the interrupted assignment as @coordinator. Check the board and active work before dispatch. Workers resume automatically. Do not duplicate their tasks or redo completed actions. Report models as provider · model and keep internal route IDs private unless requested. Respect existing permissions.";
         main = { ...main, system: typeof main.system === "string" ? `${main.system}\n${note}`
           : [...(main.system ?? []), { type: "text", text: note }] };
       }
@@ -4771,6 +4749,7 @@ export async function createAgentSession(
     } else if (event.type === "agent_start" || event.type === "steering_injected" ||
         (event.type === "followup_started" && !event.internal)) {
       commitCheckpoint();
+      if (event.type !== "agent_start") promptWorkerSelection = undefined;
       const label = event.type === "agent_start" ? checkpointLabel ?? "Queued turn" : event.text;
       checkpointLabel = undefined;
       checkpoints.beginTurn(label, event.leafIdBefore ?? null, event.userEntryId);
@@ -5093,8 +5072,8 @@ export async function createAgentSession(
     if (/\.ipynb\b|\bnotebook\b|\bjupyter\b/i.test(promptText)) {
       toActivate.push("notebook_edit");
     }
-    if (/\bsubagent\b|invoke_subagent|define_subagent|子智能体/i.test(promptText)) {
-      toActivate.push("define_subagent", "invoke_subagent");
+    if (/\bsubagents?\b|invoke_subagent|define_subagent|list_subagent_models|子智能体|子代理/i.test(promptText)) {
+      toActivate.push("define_subagent", "invoke_subagent", "list_subagent_models");
     }
     if (/\bweb_search\b|\bweb_fetch\b|\bcode_search\b|联网搜索/i.test(promptText)) {
       toActivate.push("web_search", "code_search", "web_fetch");
@@ -5542,6 +5521,8 @@ export async function createAgentSession(
           `[Swarm Runtime Initialized]`,
           `Active Swarm Goal: ${rest}`,
           `You are @coordinator. Split approved work into disjoint slices. Use swarm action=add for the first wave. Queue other ready, independent tasks immediately with action=queue, name (member or group), and tasks. Workers claim them as they finish.`,
+          `Honor explicit user choices first. Check requested routes with swarm action=models and pass provider, model and reasoningEffort to add or continue. Ask before dispatch if ambiguous or unavailable. Otherwise omit overrides to inherit this chat's swarm setting, then the global swarm default, then the main chat model. Use action=model with name=all to change workers only.`,
+          `Report models as provider · model, with effort if relevant. Keep internal route IDs and lookup lists out of replies unless the user asks for them.`,
           `Use swarm_wait with the returned since cursor. As dependencies clear, use action=continue with name and a new brief to reuse that worker's context and workspace. Do not wait for an entire wave, repeat assignments, poll, or invent work for idle members. Respect approvals and stop requests.`,
           `Verify results independently and merge/land any share/branch worktrees before concluding.`,
         ].join("\n"),
@@ -5850,6 +5831,10 @@ export async function createAgentSession(
     let finishPrompt!: (leaf: string | null) => void;
     const currentPrompt = new Promise<string | null>((resolve) => { finishPrompt = resolve; });
     activePromptLeaf = currentPrompt;
+    // The raw authored prefix excludes file/attachment contents, prompt expansion, hooks and board messages.
+    const selection = !agent.isRunning && !opts?.queuedTurnIds?.length && !options.isSubagent
+      ? authoredSwarmSelection(text.slice(0, opts?.fileMentions?.sourceLength), activeRouter) : undefined;
+    if (selection) promptWorkerSelection = selection;
     let interruptedLeaf: string | null = null;
     try {
       const stopRevision = swarmStopRevision;
@@ -5864,6 +5849,7 @@ export async function createAgentSession(
       turnCompletedCleanly = result.stopReason !== "cancelled" && result.stopReason !== "error";
       return result;
     } finally {
+      if (promptWorkerSelection === selection) promptWorkerSelection = undefined;
       turnReadOnlyActive = false;
       checkpointLabel = undefined;
       // Also close a partial window if the stream throws before agent_end.

@@ -248,7 +248,9 @@ export class SwarmRuntime {
   private readonly pausedWorkers = new Set<string>();
   private readonly executors = new Map<string, WorkerExecutor>();
   private readonly blockedWorkers = new Set<string>();
+  private readonly routeFailures = new Map<string, string>();
   private readonly pending: Assignment[] = [];
+  private queueAdmission = Promise.resolve();
   private readonly frozen = new Map<string, SavedWorker>();
   private readonly reservations = new Map<string, SavedWorker>();
   private nextAssignmentOrder = 0;
@@ -340,6 +342,7 @@ export class SwarmRuntime {
       this.discarded = !this.paused && saved.discarded === true;
       for (const name of saved.pausedWorkers) this.pausedWorkers.add(name);
       for (const name of saved.blocked) this.blockedWorkers.add(name);
+      for (const { name, model } of saved.routeFailures ?? []) this.routeFailures.set(name, model);
       for (const run of saved.frozen) this.frozen.set(run.name, run);
       for (const run of saved.reservations) this.reservations.set(run.name, run);
       for (const key of saved.seenAssignments) this.seenAssignments.add(key);
@@ -397,6 +400,7 @@ export class SwarmRuntime {
       schemaVersion: 1, sessionId, paused: this.paused,
       ...(this.discarded && !this.paused && !frozen.length && !reservations.length && !this.pending.length
         ? { discarded: true } : {}),
+      ...(this.routeFailures.size ? { routeFailures: [...this.routeFailures].map(([name, model]) => ({ name, model })) } : {}),
       pausedWorkers: [...this.pausedWorkers], blocked: [...this.blockedWorkers], frozen, reservations,
       pending: [...this.pending], pendingCount: reservations.length + this.pending.length,
       seenAssignments: [...this.seenAssignments], nextAssignmentOrder: this.nextAssignmentOrder,
@@ -763,8 +767,21 @@ export class SwarmRuntime {
     briefs: readonly string[],
     caller = "coordinator",
     continuation = false,
+    override?: Pick<UpdateMemberModelEntry, "model" | "reasoningEffort">,
   ): Promise<{ accepted: number; duplicates: number; work: SwarmWorkStatus }> {
+    // A route edit awaits the roster write. Keep duplicate checks and admission in one
+    // operation so a second continuation cannot replace the route or enqueue the same work.
     const generation = this.generation;
+    const admission = this.queueAdmission.then(() =>
+      this.admitWork(generation, target, briefs, caller, continuation, override));
+    this.queueAdmission = admission.then(() => undefined, () => undefined);
+    return admission;
+  }
+
+  private async admitWork(
+    generation: number, target: string, briefs: readonly string[], caller: string, continuation: boolean,
+    override?: Pick<UpdateMemberModelEntry, "model" | "reasoningEffort">,
+  ) {
     await this.init();
     if (!briefs.length || briefs.some((brief) => !brief.trim())) {
       throw new Error("Provide non-empty, ready assignments.");
@@ -777,6 +794,9 @@ export class SwarmRuntime {
     if (!eligible.length) throw new Error(`No live worker for "${target}" in this session.`);
     if (caller !== "coordinator" && eligible.some((m) => m.addedBy !== caller)) {
       throw new Error(`Worker "${caller}" may only assign its own helpers.`);
+    }
+    if (override && (!continuation || !exact || briefs.length !== 1)) {
+      throw new Error("A model override requires one named worker and one continuation.");
     }
     const candidates = eligible.map((m) => m.name);
     const reservations = new Set<string>();
@@ -791,9 +811,25 @@ export class SwarmRuntime {
     for (const raw of briefs) {
       const brief = raw.trim();
       const key = this.assignmentKey(target, brief);
-      if (this.seenAssignments.has(key) || reservations.has(brief)) continue;
+      // A confirmed, blocked worker can be asked to retry the same brief. Never
+      // duplicate an active, reserved, frozen or previously completed assignment.
+      const retry = continuation && exact?.brief === brief && this.blockedWorkers.has(target) &&
+        !this.runningWorkers.has(target) && !this.frozen.has(target) && !this.reservations.has(target);
+      if ((!retry && this.seenAssignments.has(key)) || reservations.has(brief)) continue;
       if (this.pending.some((task) => task.brief === brief &&
           task.candidates.some((name) => candidates.includes(name)))) continue;
+      if (override) {
+        const [edited] = await this.roster.updateModels([{ name: target, ...override }], (member) => {
+          if (!this.executors.has(target) || member.state === "killed" || this.runningWorkers.has(target) ||
+              this.frozen.has(target) || this.reservations.has(target) ||
+              this.disposed || generation !== this.generation || (caller !== "coordinator" && member.addedBy !== caller)) {
+            throw new Error("Worker is busy or no longer available for a model change.");
+          }
+        });
+        if (!edited || this.disposed || generation !== this.generation || !this.executors.has(target)) throw new Error("Swarm stopped.");
+        eligible[0] = edited;
+      }
+      if (continuation) this.routeFailures.delete(target);
       this.seenAssignments.add(key);
       this.pending.push({ order: this.nextAssignmentOrder++, target, brief, caller, candidates, continuation });
       accepted++;
@@ -1017,6 +1053,9 @@ export class SwarmRuntime {
         finished = true;
         if (!controller.signal.aborted) {
           hitError = true;
+          if (err instanceof Error && "code" in err && err.code === "SWARM_ROUTE_UNAVAILABLE" && ownsRun()) {
+            this.routeFailures.set(record.name, modelKey);
+          }
           const msg = err instanceof Error ? err.message : String(err);
           hitRateLimit = this.recordModelRateLimit(modelKey, msg);
           await this.board
@@ -1201,10 +1240,12 @@ export class SwarmRuntime {
 
   public async switchModel(
     targetName: string | undefined,
-    model: string,
+    model: string | undefined,
     reason?: string,
     caller = "coordinator",
+    reasoningEffort?: SwarmReasoningEffort,
   ): Promise<readonly SwarmMemberRecord[]> {
+    if (!model?.trim() && !reasoningEffort) throw new Error("Provide a model or reasoning effort.");
     await this.init();
     const members = await this.roster.listMembers();
     const normalizedCaller = caller.trim().toLowerCase();
@@ -1238,7 +1279,13 @@ export class SwarmRuntime {
       throw new Error(`No active swarm member or group matches "${target}".`);
     }
 
-    for (const member of matched) {
+    // Validate all targets against the same roster revision, including a worker that
+    // resumed while the caller was resolving a display name.
+    const updated = await this.roster.updateModels(matched.map((member) => ({
+      name: member.name,
+      ...(model?.trim() ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    })), (member) => {
       if (
         !isCoordinator &&
         member.name.toLowerCase() !== normalizedCaller &&
@@ -1260,20 +1307,16 @@ export class SwarmRuntime {
           `Cannot switch model for actively working member "${member.name}"; wait until it is waiting or stopped.`,
         );
       }
-    }
-
-    const updated: SwarmMemberRecord[] = [];
-    for (const member of matched) {
-      const next = await this.roster.updateState(member.name, member.state, { model });
-      updated.push(next);
-    }
+    });
 
     const suffix = reason ? ` (${reason})` : "";
+    const changed = [model && `model "${model}"`, reasoningEffort && `effort ${reasoningEffort}`].filter(Boolean).join(", ");
     await this.board.append({
       agent: caller,
-      text: `Switched model for ${updated.map((m) => `@${m.name}`).join(", ")} to "${model}"${suffix}.`,
+      text: `Updated ${changed} for ${updated.map((m) => `@${m.name}`).join(", ")}${suffix}.`,
       kind: "system",
     });
+    this.onStateChange?.();
 
     return updated;
   }
@@ -1366,6 +1409,15 @@ export class SwarmRuntime {
     if (revision !== this.pauseRevision || !this.paused) return [];
     this.pausedWorkers.clear();
     this.paused = false;
+    // Only a route rejected before provider execution is safe to restart after a correction.
+    // A normal stall can require approval or have already produced external effects.
+    for (const member of updated) {
+      const failedRoute = this.routeFailures.get(member.name);
+      if (!failedRoute || !member.brief || failedRoute === this.resolveMemberModel(member) ||
+          !this.blockedWorkers.has(member.name) || this.runningWorkers.has(member.name) ||
+          this.frozen.has(member.name) || this.reservations.has(member.name)) continue;
+      this.reservations.set(member.name, { name: member.name, brief: member.brief });
+    }
     for (const run of [...this.frozen.values(), ...this.reservations.values()]) {
       if (revision !== this.pauseRevision || this.paused || this.disposed) return [];
       const member = updated.find((m) => m.name === run.name);
@@ -1375,6 +1427,7 @@ export class SwarmRuntime {
       this.frozen.delete(run.name);
       this.reservations.delete(run.name);
       this.blockedWorkers.delete(run.name);
+      this.routeFailures.delete(run.name);
       this.launchWorker(member, run.brief, executor, run.assignment, resuming);
     }
     this.pumpWaitQueue();
@@ -1471,6 +1524,7 @@ export class SwarmRuntime {
 
     for (const member of targets) {
       this.executors.delete(member.name);
+      this.routeFailures.delete(member.name);
       this.blockedWorkers.delete(member.name);
       this.pausedWorkers.delete(member.name);
       this.frozen.delete(member.name);
@@ -1619,6 +1673,8 @@ export class SwarmRuntime {
     this.resuming = undefined;
     this.paused = false;
     this.discarded = true;
+    this.routeFailures.clear();
+    this.blockedWorkers.clear();
     this.pending.length = 0;
     this.seenAssignments.clear();
     const writes: Promise<unknown>[] = [];

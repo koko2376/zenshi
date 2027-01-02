@@ -528,7 +528,14 @@ export function findCompactionCutPoint(
   const preferUserBoundary = options.preferUserBoundary ?? false;
   const allowFullCompaction = options.allowFullCompaction ?? false;
 
-  const { latestCompaction, activeMessages } = extractActiveBranchWindow(branchEntries);
+  // Custom token estimators and summarizers can inspect both sides of the cut.
+  // Preserve the journal entries for replay, but keep their opaque state private.
+  const { latestCompaction, activeMessages: journal } = extractActiveBranchWindow(branchEntries);
+  const activeMessages = journal.map((entry) => {
+    if (!entry.responsesReasoning) return entry;
+    const { responsesReasoning: _, ...visible } = entry;
+    return visible;
+  });
   const prevSummaryTokens =
     latestCompaction !== null ? estimateTextTokens(latestCompaction.summary) : 0;
 
@@ -1625,6 +1632,8 @@ function isTokenEstimableMessage(value: unknown): value is TokenEstimableMessage
 }
 
 function estimateMessageTokens(message: TokenEstimableMessage): number {
+  // An opaque-only assistant turn has no text or tool framing to estimate.
+  if (message.role === "assistant" && !message.content.length && !message.toolCalls?.length) return 0;
   let total = MESSAGE_FRAMING_TOKENS;
 
   const inlineToolCallIds = new Set<string>();

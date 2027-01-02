@@ -26,6 +26,10 @@ describe("delegation choices", () => {
     expect(delegationDefault(routing, "subagent")).toBe("inherit");
     expect(delegationDefault(routing, "worker")).toBe("model/one");
     expect(delegationDefault({ ...routing, defaultSwarmModel: "group/g-123" }, "worker")).toBe("group/g-123");
+    expect(delegationDefault({ ...routing, delegationEndpointId: "auto/test" }, "worker")).toBe("auto/test");
+    expect(delegationDefault({ ...routing, delegationEndpointId: "review", groups: [
+      { id: "review", label: "Review", strategy: "sequential", endpointIds: ["one"] },
+    ] }, "worker")).toBe("review");
     expect(eligibleGroups(groups, endpoints, "coordinator").map((g) => g.label)).toEqual(["Lead"]);
     expect(delegationOptions(groups, endpoints, "worker", false).map((item) => item.value))
       .toEqual(["group/g-123", "group/nested", "model/one"]);

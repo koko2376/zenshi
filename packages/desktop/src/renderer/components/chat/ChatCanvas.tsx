@@ -126,6 +126,7 @@ export interface ChatCanvasProps {
   readonly onPromoteQueued?: (turnId: string) => void;
   readonly onQuickPrompt: (prompt: string) => void;
   readonly streamChoreography?: boolean;
+  readonly keepWorkCollapsed?: boolean;
   readonly reducedMotion?: boolean;
   readonly mascotActive?: boolean;
   readonly streamerMode?: boolean;
@@ -148,7 +149,7 @@ export interface ChatCanvasProps {
 // Persist manual expand/collapse choices across conversation switches so a collapsed
 // failed command never springs back open when revisiting a session.
 const toolExpandOverrides = new Map<string, boolean>();
-const workSummaryExpandOverrides = new Map<string, boolean>();
+const expandedWorkSummaries = new Set<string>();
 
 function formatReconnectingReason(reason: string | undefined): string | null {
   if (!reason) return null;
@@ -1859,14 +1860,15 @@ export function coalesceSegmentRun(segments: readonly ChatTurnSegment[]): readon
 
 /**
  * Partition assistant turn segments into collapsible work steps and visible answer prose.
- * Only work preceding (and including) the last real tool or compaction step can enter the
- * collapsed summary group — thinking-only + text responses NEVER fold answer prose away.
+ * The last action separates intermediate narration from the answer. Thinking interleaved
+ * with the answer must never cause that prose to be folded or split.
  */
 export function partitionTurnSegments(
   resolvedSegments: readonly ChatTurnSegment[],
   options: {
     readonly isActiveStreaming: boolean;
     readonly hasRunningWorkTool: boolean;
+    readonly keepWorkCollapsed?: boolean;
     readonly hasVisibleTool?: (toolCallId: string) => boolean;
   },
 ): {
@@ -1877,7 +1879,7 @@ export function partitionTurnSegments(
   let lastActionIdx = -1;
   for (let i = resolvedSegments.length - 1; i >= 0; i -= 1) {
     const seg = resolvedSegments[i]!;
-    if (seg.kind === "compaction") {
+    if (seg.kind === "compaction" && !(options.keepWorkCollapsed && seg.status === "error")) {
       lastActionIdx = i;
       break;
     }
@@ -1890,6 +1892,24 @@ export function partitionTurnSegments(
         break;
       }
     }
+  }
+
+  if (options.keepWorkCollapsed) {
+    const work: ChatTurnSegment[] = [];
+    const tail: ChatTurnSegment[] = [];
+    resolvedSegments.forEach((seg, index) => {
+      if ((seg.kind === "text" && index > lastActionIdx) ||
+          (seg.kind === "compaction" && seg.status === "error")) {
+        tail.push(seg);
+      } else {
+        work.push(seg);
+      }
+    });
+    return {
+      workSegments: coalesceSegmentRun(work),
+      tailSegments: coalesceSegmentRun(tail),
+      hasActionStep: lastActionIdx !== -1,
+    };
   }
 
   if (lastActionIdx === -1) {
@@ -3254,7 +3274,7 @@ export const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHea
   return (
     <div className="my-1.5" data-testid="step-plan-wrapper">
       <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-normal text-zenshi-muted">
-        {leadingControl ? (
+        {leadingControl !== undefined ? (
           leadingControl
         ) : isRunning && plan.focus ? (
           <span className="zenshi-shimmer-text truncate">
@@ -4944,6 +4964,7 @@ function PendingQuestionCard({
 }
 
 const ChatMessageRow = memo(function ChatMessageRow({
+  sessionId,
   msg,
   isActiveStreaming,
   isLatestMessage,
@@ -4966,11 +4987,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onReadWorkspaceFile,
   onInspectAttachment,
   streamChoreography = true,
+  keepWorkCollapsed = false,
   reducedMotion = false,
   streamerMode = false,
   streamerTerms,
   streamerBlurOutputs = false,
 }: {
+  readonly sessionId: string;
   readonly msg: ChatMessageItem;
   readonly isActiveStreaming: boolean;
   readonly isLatestMessage: boolean;
@@ -4993,6 +5016,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
   readonly onInspectAttachment?: (att: ConversationAttachment) => void;
   readonly streamChoreography?: boolean;
+  readonly keepWorkCollapsed?: boolean;
   readonly reducedMotion?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
@@ -5005,9 +5029,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const [editDraft, setEditDraft] = useState(msg.content);
   const [userPromptExpanded, setUserPromptExpanded] = useState(false);
   const [userPromptNeedsClamp, setUserPromptNeedsClamp] = useState(false);
-  const workSummaryKey = `work:${msg.id}`;
+  const workSummaryKey = JSON.stringify([sessionId, msg.id]);
   const [workSummaryExpanded, setWorkSummaryExpanded] = useState<boolean>(() =>
-    Boolean(workSummaryExpandOverrides.get(workSummaryKey)),
+    expandedWorkSummaries.has(workSummaryKey),
   );
   const [liveWorkNowMs, setLiveWorkNowMs] = useState<number>(() => Date.now());
   useEffect(() => {
@@ -5485,65 +5509,52 @@ const ChatMessageRow = memo(function ChatMessageRow({
               ) : null;
             };
 
-            // Group intermediate work ONLY when at least one real tool/compaction step exists:
-            // work up through the last action step folds into `已工作 Xs >`, while all post-action
-            // thinking and answer prose stay coalesced and unbroken outside the fold.
             const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
-            const runningToolCall = isActiveStreaming
-              ? [...workToolCalls].reverse().find((tc) => tc.status === "running") ?? null
-              : null;
-            const { workSegments, tailSegments, hasActionStep } = partitionTurnSegments(
-              resolvedSegments,
-              {
-                isActiveStreaming,
-                hasRunningWorkTool: runningToolCall !== null,
-                hasVisibleTool: (id) => toolById.has(id),
+            const hasRunningWorkTool = isActiveStreaming && workToolCalls.some((tc) => tc.status === "running");
+            const { workSegments, tailSegments } = partitionTurnSegments(resolvedSegments, {
+              isActiveStreaming,
+              hasRunningWorkTool,
+              keepWorkCollapsed,
+              hasVisibleTool: (id) => {
+                const tool = toolById.get(id);
+                // A checklist update after the answer isn't a new action boundary.
+                return !!tool && (!keepWorkCollapsed || !isStepOrFocusToolName(tool.name));
               },
-            );
-            const hasTailText = tailSegments.some((s) => s.kind === "text");
-            let runningToolStatusText: string | null = null;
-            if (runningToolCall) {
-              const { verb, target } = formatToolCallHeading(runningToolCall);
-              const humanVerb = formatHumanToolVerb(verb, true, isZh);
-              const cleanTarget = target ? redactForStreamerMode(target, streamerMode) : "";
-              runningToolStatusText = cleanTarget ? `${humanVerb} ${cleanTarget}` : `${humanVerb}…`;
-            }
-            const workStepCount = workSegments.reduce((acc, s) => {
-              if (s.kind === "tools") return acc + (Array.isArray(s.toolCallIds) ? s.toolCallIds.length : 0);
-              if (s.kind === "thinking" || s.kind === "compaction") return acc + 1;
-              return acc;
-            }, 0);
+            });
             const workErrorCount = workToolCalls.filter(isRealToolError).length;
-            const shouldGroupWork =
-              !isActiveStreaming &&
-              hasActionStep &&
-              workStepCount >= 1;
+            const shouldGroupWork = workSegments.length > 0;
             const effectiveDurationMs = isActiveStreaming
               ? Math.max(totalTurnDurationMs, Math.max(1000, liveWorkNowMs - msg.createdAt))
               : totalTurnDurationMs;
             const workDurationLabel = formatWorkedDuration(effectiveDurationMs, isZh);
 
+            const workSummaryLabel = isActiveStreaming
+              ? isZh ? `工作中 ${workDurationLabel}` : `Working ${workDurationLabel}`
+              : isZh ? `已工作 ${workDurationLabel}` : `Worked for ${workDurationLabel}`;
             const workSummaryButton = shouldGroupWork ? (
               <button
                 type="button"
-                onClick={() =>
-                  setWorkSummaryExpanded((prev) => {
-                    const next = !prev;
-                    workSummaryExpandOverrides.set(workSummaryKey, next);
-                    return next;
-                  })
-                }
+                data-testid="worked-summary-toggle"
+                onClick={() => {
+                  if (workSummaryExpanded) expandedWorkSummaries.delete(workSummaryKey);
+                  else expandedWorkSummaries.add(workSummaryKey);
+                  setWorkSummaryExpanded(!workSummaryExpanded);
+                }}
                 aria-expanded={workSummaryExpanded}
-                className="-ml-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1.5 text-sm font-normal text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg-secondary motion-reduce:transition-none"
+                className="-ml-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1.5 text-sm font-normal text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
               >
                 {workErrorCount > 0 ? (
                   <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
                 ) : null}
-                <span className="tabular-nums">
-                  {isZh
-                    ? `已工作 ${workDurationLabel}`
-                    : `Worked for ${workDurationLabel}`}
-                </span>
+                {isActiveStreaming && !workSummaryExpanded && !reducedMotion ? (
+                  <span className="zenshi-shimmer-text tabular-nums">
+                    <span className="shimmer-text-mask">
+                      <span className="shimmer-text-track">{workSummaryLabel}</span>
+                    </span>
+                  </span>
+                ) : (
+                  <span className="tabular-nums">{workSummaryLabel}</span>
+                )}
                 {workErrorCount > 0 ? (
                   <span className="text-xs text-zenshi-danger tabular-nums">
                     {isZh ? `${workErrorCount} 异常` : `${workErrorCount} error${workErrorCount > 1 ? "s" : ""}`}
@@ -5577,60 +5588,57 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
             return (
               <>
-                {consolidatedPlan && shouldGroupWork ? (
+                {shouldGroupWork ? (
                   <div className="my-1" data-testid="worked-summary-group">
-                    <ConsolidatedStepsHeaderAndCard
-                      plan={consolidatedPlan}
-                      isRunning={isActiveStreaming}
-                      durationMs={effectiveDurationMs}
-                      leadingControl={workSummaryButton}
-                    />
+                    {consolidatedPlan && !keepWorkCollapsed ? (
+                      <ConsolidatedStepsHeaderAndCard
+                        plan={consolidatedPlan}
+                        isRunning={isActiveStreaming}
+                        durationMs={effectiveDurationMs}
+                        leadingControl={workSummaryButton}
+                      />
+                    ) : workSummaryButton}
                     {workSummaryExpanded ? (
-                      <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
+                      <div data-testid="worked-summary-details" className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
+                        {consolidatedPlan && keepWorkCollapsed ? (
+                          <ConsolidatedStepsHeaderAndCard
+                            plan={consolidatedPlan}
+                            isRunning={isActiveStreaming}
+                            durationMs={effectiveDurationMs}
+                            leadingControl={consolidatedPlan.focus ? (
+                              <span className="truncate">
+                                {renderStreamerBlurText(consolidatedPlan.focus, streamerMode, streamerTerms)}
+                              </span>
+                            ) : null}
+                          />
+                        ) : null}
                         {workSegments.map((seg, i) =>
                           renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work", false),
                         )}
                       </div>
                     ) : null}
                   </div>
-                ) : (
-                  <>
-                    {consolidatedPlan && !isActiveStreaming ? (
-                      <ConsolidatedStepsHeaderAndCard
-                        plan={consolidatedPlan}
-                        isRunning={isActiveStreaming}
-                        durationMs={effectiveDurationMs}
-                      />
-                    ) : null}
+                ) : consolidatedPlan && !isActiveStreaming ? (
+                  <ConsolidatedStepsHeaderAndCard
+                    plan={consolidatedPlan}
+                    isRunning={false}
+                    durationMs={effectiveDurationMs}
+                  />
+                ) : null}
 
-                    {waitingInitialTTFT ? (
-                      <ThinkingDisclosure
-                        thinking=""
-                        tools={msg.toolCalls}
-                        isLive={true}
-                        startedAt={msg.createdAt}
-                        phaseHint="initial"
-                      />
-                    ) : null}
-
-                    {shouldGroupWork ? (
-                      <div className="my-1" data-testid="worked-summary-group">
-                        {workSummaryButton}
-                        {workSummaryExpanded ? (
-                          <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
-                            {workSegments.map((seg, i) =>
-                              renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work", false),
-                            )}
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : (
-                      workSegments.map((seg, i) =>
-                        renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work", false),
-                      )
-                    )}
-                  </>
-                )}
+                {waitingInitialTTFT ? (
+                  keepWorkCollapsed ? (
+                    <span className="text-sm text-zenshi-muted tabular-nums">{workSummaryLabel}</span>
+                  ) : (
+                    <ThinkingDisclosure
+                      thinking=""
+                      tools={msg.toolCalls}
+                      isLive={true}
+                      startedAt={msg.createdAt}
+                      phaseHint="initial"
+                    />
+                  )
+                ) : null}
 
                 {inlinePlanSplitIdx >= 0 && consolidatedPlan ? (
                   <>
@@ -5659,20 +5667,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   )
                 )}
 
-                {shouldGroupWork && !workSummaryExpanded && isActiveStreaming && !hasTailText && runningToolStatusText ? (
-                  <div
-                    data-testid="collapsed-live-step-status"
-                    className="flex min-h-6 items-center gap-1.5 text-xs text-zenshi-muted"
-                  >
-                    <span className="zenshi-shimmer-text truncate">
-                      <span className="shimmer-text-mask">
-                        <span className="shimmer-text-track">{runningToolStatusText}</span>
-                      </span>
-                    </span>
-                  </div>
-                ) : null}
-
-                {waitingPostToolThinking && !runningToolStatusText ? (
+                {waitingPostToolThinking && !hasRunningWorkTool && !shouldGroupWork ? (
                   <ThinkingDisclosure
                     thinking=""
                     tools={msg.toolCalls}
@@ -5968,6 +5963,7 @@ export const ChatCanvas = memo(function ChatCanvas({
   onPromoteQueued,
   onQuickPrompt,
   streamChoreography = true,
+  keepWorkCollapsed = false,
   reducedMotion = false,
   mascotActive = true,
   streamerMode = false,
@@ -6648,7 +6644,7 @@ export const ChatCanvas = memo(function ChatCanvas({
             </div>
           ) : null}
 
-          <div className="space-y-6">
+          <div key={session?.summary.id} className="space-y-6">
             {timeline.map((msg) => !("role" in msg) || msg.peer ? (
               <PeerActivity
                 inline
@@ -6660,6 +6656,7 @@ export const ChatCanvas = memo(function ChatCanvas({
             ) : (
               <ChatMessageRow
                 key={msg.id}
+                sessionId={session?.summary.id ?? ""}
                 msg={msg}
                 isLatestMessage={msg === lastMessage}
                 isActiveStreaming={
@@ -6692,6 +6689,7 @@ export const ChatCanvas = memo(function ChatCanvas({
                 {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}
                 onInspectAttachment={setInspectedAttachment}
                 streamChoreography={streamChoreography}
+                keepWorkCollapsed={keepWorkCollapsed}
                 reducedMotion={reducedMotion}
                 streamerMode={streamerMode}
                 streamerBlurOutputs={streamerBlurOutputs}
