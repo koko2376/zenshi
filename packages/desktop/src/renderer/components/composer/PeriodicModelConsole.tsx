@@ -106,17 +106,16 @@ function formatCtxTag(tokens: number): string {
   return `${Math.round(tokens / 1_000)}K`;
 }
 
-/**
- * Soft tactile detent gravity warp for continuous pointer following:
- * keeps the knob 100% responsive under the cursor while imparting a gentle
- * magnetic pull near each discrete detent tick (zero dead-zone stalling).
- */
-function applyGentleDetentGravity(ptrPct: number, count: number): number {
-  const clamped = Math.min(1, Math.max(0, ptrPct));
-  if (count <= 1) return clamped;
-  const intervals = count - 1;
-  const pulled = clamped - Math.sin(clamped * Math.PI * 2 * intervals) * 0.011;
-  return Math.min(1, Math.max(0, pulled));
+const LAST_EFFORT = EFFORT_STEPS.length - 1;
+
+/** Max starts at the last reachable thumb center, not halfway through the final interval. */
+export function effortSliderPosition(clientX: number, left: number, width: number, radius = 11) {
+  const span = width - 2 * radius;
+  if (span <= 0) return undefined;
+  const offset = clientX - left - radius;
+  const fraction = offset >= span ? 1 : Math.max(0, offset / span);
+  const index = fraction === 1 ? LAST_EFFORT : Math.min(LAST_EFFORT - 1, Math.round(fraction * LAST_EFFORT));
+  return { fraction, index };
 }
 
 export interface PeriodicModelConsoleProps {
@@ -165,75 +164,12 @@ export function PeriodicModelConsole({
   const pausedEndpoints = useRoutePauses(enabledEndpoints);
   const [hoveredGroupId, setHoveredGroupId] = useState<string | null>(null);
   const sliderTrackRef = useRef<HTMLDivElement | null>(null);
-  const isDraggingSliderRef = useRef(false);
-  const dragDesiredPctRef = useRef<number | null>(null);
-  const dragEnteredMaxRef = useRef(false);
-  const dragLastOriginRef = useRef<{ readonly clientX: number; readonly clientY: number } | undefined>(
-    undefined,
-  );
-  const springRafRef = useRef<number | null>(null);
-
-  const targetIdx = Math.max(0, EFFORT_STEPS.indexOf(reasoningEffort));
-  const targetPct = persistentReasoning ? 1 : targetIdx / (EFFORT_STEPS.length - 1);
-  const [visualPct, setVisualPct] = useState(targetPct);
-  const visualPctRef = useRef(targetPct);
-  visualPctRef.current = visualPct;
-  const targetPctRef = useRef(targetPct);
-  targetPctRef.current = targetPct;
-  const [riseKey, setRiseKey] = useState(0);
-  const prevLabelKeyRef = useRef(`${reasoningEffort}:${persistentReasoning}`);
-
-  useEffect(() => {
-    const key = `${reasoningEffort}:${persistentReasoning}`;
-    if (prevLabelKeyRef.current !== key) {
-      prevLabelKeyRef.current = key;
-      setRiseKey((k) => k + 1);
-    }
-  }, [reasoningEffort, persistentReasoning]);
-
-  const ensureSpringLoop = () => {
-    if (springRafRef.current !== null) return;
-    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
-      const dest = dragDesiredPctRef.current ?? targetPctRef.current;
-      visualPctRef.current = dest;
-      setVisualPct(dest);
-      return;
-    }
-    const tick = () => {
-      const isDragging = isDraggingSliderRef.current && dragDesiredPctRef.current !== null;
-      const goal = isDragging ? dragDesiredPctRef.current! : targetPctRef.current;
-      const cur = visualPctRef.current;
-      const diff = goal - cur;
-      if (Math.abs(diff) < 0.0018) {
-        visualPctRef.current = goal;
-        setVisualPct(goal);
-        if (isDragging) {
-          springRafRef.current = window.requestAnimationFrame(tick);
-        } else {
-          springRafRef.current = null;
-        }
-        return;
-      }
-      // Silky 60fps continuous follow while dragging; plush damped settle on release
-      const next = cur + diff * (isDragging ? 0.45 : 0.28);
-      visualPctRef.current = next;
-      setVisualPct(next);
-      springRafRef.current = window.requestAnimationFrame(tick);
-    };
-    springRafRef.current = window.requestAnimationFrame(tick);
-  };
-
-  useEffect(() => {
-    if (!isDraggingSliderRef.current && Math.abs(visualPctRef.current - targetPct) >= 0.0018) {
-      ensureSpringLoop();
-    }
-    return () => {
-      if (springRafRef.current !== null && typeof window !== "undefined") {
-        window.cancelAnimationFrame(springRafRef.current);
-        springRafRef.current = null;
-      }
-    };
-  }, [targetPct]);
+  const dragPointer = useRef<number | null>(null);
+  const [drag, setDrag] = useState<ReturnType<typeof effortSliderPosition>>();
+  const showPersistent = persistentReasoning && !drag;
+  const targetIdx = drag?.index ?? (showPersistent ? LAST_EFFORT : Math.max(0, EFFORT_STEPS.indexOf(reasoningEffort)));
+  const shownEffort = EFFORT_STEPS[targetIdx]!;
+  const visualPct = drag?.fraction ?? targetIdx / LAST_EFFORT;
 
   const q = filterQuery.trim().toLowerCase();
   const providers = useMemo(
@@ -375,7 +311,7 @@ export function PeriodicModelConsole({
       origin?.clientX ?? (rect ? rect.left + rect.width - 11 : window.innerWidth * 0.5);
     const oy =
       origin?.clientY ?? (rect ? rect.top + rect.height / 2 : window.innerHeight - 120);
-    // Defer WebGL2 mount until after the slider spring frame renders so dragging never hitches
+    // Keep the effect off the input frame.
     waveDelayRef.current = setTimeout(() => {
       waveDelayRef.current = null;
       const variant = detectCurrentLiquidVariant();
@@ -395,86 +331,44 @@ export function PeriodicModelConsole({
     }, 65);
   };
 
-  const applyEffortChange = (
-    next: ReasoningEffort,
-    origin?: { readonly clientX: number; readonly clientY: number },
-    deferWave = false,
-  ) => {
-    if (persistentReasoning && onChangePersistentReasoning) {
-      onChangePersistentReasoning(false);
-    }
+  const applyEffortChange = (next: ReasoningEffort) => {
+    if (persistentReasoning) onChangePersistentReasoning?.(false);
     if (next === reasoningEffort) return;
-    const enteredMax = next === "max" && reasoningEffort !== "max";
     onChangeReasoningEffort(next);
-    if (enteredMax) {
-      if (deferWave) {
-        dragEnteredMaxRef.current = true;
-        dragLastOriginRef.current = origin;
-      } else {
-        triggerMaxEffortInhaleWave(origin);
-      }
-    }
+    if (next === "max") triggerMaxEffortInhaleWave();
   };
 
-  const commitSliderPointer = (clientX: number, isContinuousDrag = false) => {
-    if (isEffortLocked) return;
-    const el = sliderTrackRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 22) return;
-    // Align pointer coordinate to exact knob centers [11px .. width - 11px]
-    const usable = rect.width - 22;
-    const ptrPct = Math.min(1, Math.max(0, (clientX - (rect.left + 11)) / usable));
-    if (isContinuousDrag) {
-      dragDesiredPctRef.current = applyGentleDetentGravity(ptrPct, EFFORT_STEPS.length);
-      ensureSpringLoop();
-    }
-    const idx = Math.round(ptrPct * (EFFORT_STEPS.length - 1));
-    const next = EFFORT_STEPS[idx] ?? "medium";
-    applyEffortChange(
-      next,
-      {
-        clientX: rect.left + 11 + usable * (idx / (EFFORT_STEPS.length - 1)),
-        clientY: rect.top + rect.height / 2,
-      },
-      isContinuousDrag,
-    );
+  const knobRadius = isClaudeSelected ? 9 : 11;
+  const readPointer = (clientX: number) => {
+    const rect = sliderTrackRef.current?.getBoundingClientRect();
+    return rect && effortSliderPosition(clientX, rect.left, rect.width, knobRadius);
   };
-
-  const finishSliderDrag = () => {
-    if (!isDraggingSliderRef.current) return;
-    isDraggingSliderRef.current = false;
-    dragDesiredPctRef.current = null;
-    ensureSpringLoop();
-    if (dragEnteredMaxRef.current) {
-      dragEnteredMaxRef.current = false;
-      triggerMaxEffortInhaleWave(dragLastOriginRef.current);
-      dragLastOriginRef.current = undefined;
-    }
+  const finishSliderDrag = (pointerId: number, clientX?: number) => {
+    if (dragPointer.current !== pointerId) return;
+    dragPointer.current = null;
+    setDrag(undefined);
+    if (isEffortLocked || clientX === undefined) return;
+    const final = readPointer(clientX);
+    if (final) applyEffortChange(EFFORT_STEPS[final.index]!);
   };
-
-  const knobPosCss = `calc(11px + (100% - 22px) * ${visualPct.toFixed(4)})`;
-  const isOff = !persistentReasoning && reasoningEffort === "none";
-  const energyAttr =
-    persistentReasoning || reasoningEffort === "max"
-      ? "max"
-      : reasoningEffort === "high" || reasoningEffort === "xhigh"
-        ? "high"
-        : "normal";
+  const positionCss = (fraction: number) => `calc(${knobRadius}px + (100% - ${2 * knobRadius}px) * ${fraction})`;
+  const knobPosCss = positionCss(visualPct);
+  const isOff = !showPersistent && shownEffort === "none";
+  const energyAttr = shownEffort === "max" ? "max" : shownEffort === "high" || shownEffort === "xhigh" ? "high" : "normal";
 
   const activeEffortDisplay = isEffortLocked
     ? isZh
       ? "固定"
       : "Fixed"
-    : persistentReasoning
+    : showPersistent
       ? isZh
         ? "持续推理"
         : "Persistent"
-      : reasoningEffort === "none"
+      : shownEffort === "none"
         ? isZh
           ? "无"
           : "Off"
-        : effortLabelFor(reasoningEffort);
+        : effortLabelFor(shownEffort);
 
   return (
     <div
@@ -731,7 +625,7 @@ export function PeriodicModelConsole({
                   {t("composer.thinking")}
                 </span>
                 <span
-                  key={riseKey}
+                  key={activeEffortDisplay}
                   data-testid="model-selector-effort-active-label"
                   className={`zenshi-effort-val-rise inline-flex items-center gap-1 text-[11px] font-semibold ${
                     isEffortLocked || isOff
@@ -752,49 +646,46 @@ export function PeriodicModelConsole({
                 tabIndex={isEffortLocked ? -1 : 0}
                 aria-label={t("composer.thinking")}
                 aria-valuemin={0}
-                aria-valuemax={EFFORT_STEPS.length - 1}
+                aria-valuemax={LAST_EFFORT}
+                aria-disabled={isEffortLocked}
                 aria-valuenow={targetIdx}
                 aria-valuetext={activeEffortDisplay}
                 data-testid="model-effort-slider-track"
                 data-energy={isOff || isEffortLocked ? "none" : energyAttr}
                 data-locked={isEffortLocked ? "true" : "false"}
                 onKeyDown={(ev) => {
-                  if (isEffortLocked) return;
-                  if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
-                    ev.preventDefault();
-                    const next = EFFORT_STEPS[Math.min(EFFORT_STEPS.length - 1, targetIdx + 1)];
-                    if (next) applyEffortChange(next);
-                  } else if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
-                    ev.preventDefault();
-                    const next = EFFORT_STEPS[Math.max(0, targetIdx - 1)];
-                    if (next) applyEffortChange(next);
-                  }
+                  if (isEffortLocked || dragPointer.current !== null) return;
+                  let index = targetIdx;
+                  if (ev.key === "Home") index = 0;
+                  else if (ev.key === "End") index = LAST_EFFORT;
+                  else if (ev.key === "ArrowRight" || ev.key === "ArrowUp") index = Math.min(LAST_EFFORT, index + 1);
+                  else if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") index = Math.max(0, index - 1);
+                  else return;
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  applyEffortChange(EFFORT_STEPS[index]!);
                 }}
                 onPointerDown={(ev) => {
-                  if (isEffortLocked) return;
-                  isDraggingSliderRef.current = true;
-                  dragEnteredMaxRef.current = false;
-                  ev.currentTarget.setPointerCapture?.(ev.pointerId);
-                  commitSliderPointer(ev.clientX, true);
+                  if (isEffortLocked || ev.button !== 0 || dragPointer.current !== null) return;
+                  ev.preventDefault();
+                  ev.currentTarget.focus({ preventScroll: true });
+                  ev.currentTarget.setPointerCapture(ev.pointerId);
+                  dragPointer.current = ev.pointerId;
+                  setDrag(readPointer(ev.clientX));
                 }}
                 onPointerMove={(ev) => {
-                  if (!isDraggingSliderRef.current || isEffortLocked) return;
-                  commitSliderPointer(ev.clientX, true);
+                  if (dragPointer.current === ev.pointerId) setDrag(readPointer(ev.clientX));
                 }}
-                onPointerUp={(ev) => {
-                  ev.currentTarget.releasePointerCapture?.(ev.pointerId);
-                  finishSliderDrag();
-                }}
-                onPointerCancel={() => {
-                  finishSliderDrag();
-                }}
+                onPointerUp={(ev) => finishSliderDrag(ev.pointerId, ev.clientX)}
+                onPointerCancel={(ev) => finishSliderDrag(ev.pointerId)}
+                onLostPointerCapture={(ev) => finishSliderDrag(ev.pointerId)}
                 className="zenshi-effort-track"
               >
                 {/* Optical Gradient Fill + Sweeping Specular Ribbon */}
                 <div
                   data-off={isOff || isEffortLocked ? "true" : "false"}
                   className="zenshi-effort-fill"
-                  style={{ width: knobPosCss }}
+                  style={{ width: visualPct === 1 ? "100%" : knobPosCss, borderRadius: visualPct === 1 ? 11 : undefined }}
                 >
                   {!isOff && !isEffortLocked && !isClaudeSelected ? (
                     <div className="zenshi-effort-sheen" aria-hidden="true" />
@@ -837,7 +728,7 @@ export function PeriodicModelConsole({
                 <div className="absolute inset-0 flex" aria-hidden="false">
                   {EFFORT_STEPS.map((lv, idx) => {
                     const stepPct = idx / (EFFORT_STEPS.length - 1);
-                    const tickPos = `calc(11px + (100% - 22px) * ${stepPct})`;
+                    const tickPos = positionCss(stepPct);
                     const reached = idx <= targetIdx && !isOff && !isEffortLocked;
                     return (
                       <button
@@ -849,13 +740,8 @@ export function PeriodicModelConsole({
                         aria-label={effortLabelFor(lv)}
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          if (!isEffortLocked) {
-                            const r = ev.currentTarget.getBoundingClientRect();
-                            applyEffortChange(lv, {
-                              clientX: r.left + r.width / 2,
-                              clientY: r.top + r.height / 2,
-                            });
-                          }
+                          // Pointer selection uses the measured track, including the last 11px cap.
+                          if (!isEffortLocked && ev.detail === 0) applyEffortChange(lv);
                         }}
                         className="h-full flex-1 bg-transparent"
                       >

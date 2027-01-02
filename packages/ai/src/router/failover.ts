@@ -32,6 +32,12 @@ import {
   type ResponsesPersistentRejectKind,
 } from "../translators/openai-responses.js";
 import { isRecord, UPSTREAM_GRAMMAR_FAULT_RE } from "../translators/types.js";
+import {
+  applyEffortRetry,
+  planEffortRetry,
+  preserveReasoningOnCompat,
+  type EffortRetry,
+} from "./effort-retry.js";
 import { noEligibleKeyMessage } from "./key-model-access.js";
 import {
   hasModelAccess,
@@ -801,7 +807,8 @@ export async function* executeWithFailover(
   const MAX_PLUGIN_FORCED_RETRIES = 3;
   const MAX_COMPACTIONS_PER_REQ = 2;
   const triedKeysByEndpoint = new Map<string, Set<string>>();
-  const compatFallbackUsed = new Set<string>();
+  const compatFallbacks = new Map<string, "basic" | "full">();
+  const effortRetries = new Map<string, EffortRetry>();
   const omitBackgroundUsed = new Set<string>();
   const clientClockUsed = new Set<string>();
   const hasCallerClientClockTool = hasClientClockTool(request.tools);
@@ -1018,6 +1025,8 @@ export async function* executeWithFailover(
     let finalUsage: TokenUsage = EMPTY_USAGE;
     let attemptError: StreamErrorInfo | undefined;
     let persistentReject: ResponsesPersistentRejectKind = null;
+    const effortRetry = effortRetries.get(endpoint.id);
+    let effortReject: ReturnType<typeof planEffortRetry>;
     const usingClientClock = endpoint.dialect === "openai-responses" && !ordinaryRequest &&
       (mode === "client-clock" || clientClockUsed.has(endpoint.id));
 
@@ -1042,7 +1051,8 @@ export async function* executeWithFailover(
             ? { "x-zenshi-auth-mode": "oauth" }
             : undefined;
       const compatHeaders: Record<string, string> = {};
-      if (compatFallbackUsed.has(endpoint.id)) {
+      const compat = compatFallbacks.get(endpoint.id);
+      if (compat) {
         compatHeaders["x-zenshi-compat-fallback"] = "1";
       }
       if (!ordinaryRequest && omitBackgroundUsed.has(endpoint.id)) {
@@ -1058,11 +1068,16 @@ export async function* executeWithFailover(
       const encodeContext = {
         baseUrl: runtimeAuth.baseUrl,
         model: wireModel,
+        ...(endpoint.reasoningEfforts !== undefined ? { reasoningEfforts: endpoint.reasoningEfforts } : {}),
+        ...(compat === "basic" ? { preserveReasoningOnCompat: true } : {}),
         ...(runtimeAuth.apiKey !== undefined ? { apiKey: runtimeAuth.apiKey } : {}),
         ...(mergedHeaders !== undefined ? { headers: mergedHeaders } : {}),
         ...(endpoint.pricing !== undefined ? { pricing: endpoint.pricing } : {}),
       };
       const outboundReq = translator.encodeRequest({ ...sanitizedReq, stream: true }, encodeContext);
+      if (effortRetry) applyEffortRetry(outboundReq.body, effortRetry);
+      // Snapshot before hooks, including those that mutate nested fields in place.
+      const encodedEffort = wireReasoningLevel(outboundReq.body);
 
       let finalUrl = outboundReq.url;
       let finalHeaders = applyDefaultClientIdentityHeaders(outboundReq.headers);
@@ -1134,6 +1149,14 @@ export async function* executeWithFailover(
         return wireReasoningLevel(ordinary.body) !== level ? "persistent_mode" : null;
       };
 
+      const classifyRejection = (error: StreamErrorInfo, message = error.message): void => {
+        persistentReject = classifyPersistentError(error);
+        if (!persistentReject && !sanitizedReq.persistentReasoning &&
+            sanitizedReq.reasoningEffort && sanitizedReq.reasoningEffort !== "none") {
+          effortReject = planEffortRetry({ ...error, message }, encodedEffort, wireReasoningLevel(finalBody), effortRetry);
+        }
+      };
+
       const pendingResponse = endpointFetch(finalUrl, {
         method: outboundReq.method,
         headers: finalHeaders,
@@ -1152,7 +1175,8 @@ export async function* executeWithFailover(
         const body = response.text().catch(() => "");
         const bodyText = await (compacting ? abortable(body, attemptController.signal) : body);
         attemptError = classifyHttpFailure(response.status, bodyText, response.headers, responseNow);
-        persistentReject = classifyPersistentError(attemptError);
+        // Keep the public error concise, but a structured enum can follow a long validation message.
+        classifyRejection(attemptError, bodyText);
       } else {
         const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
         const decodeCtx: ResponsesDecodeStreamContext = {
@@ -1203,9 +1227,9 @@ export async function* executeWithFailover(
             const allowMidStreamRecovery = Boolean(
               retryPolicy && retryPolicy.mode !== "off",
             );
-            persistentReject = classifyPersistentError(event.error);
+            classifyRejection(event.error);
             // Capability negotiation must never replay output, even under infinite retries.
-            const canRecoverStreamError = persistentReject !== null
+            const canRecoverStreamError = persistentReject !== null || effortReject !== undefined
               ? !hasCommittedOutput && !hasEmittedToolCall
               : (!hasEmittedToolCall || allowMidStreamRecovery) &&
                 (!hasCommittedOutput || allowMidStreamRecovery) &&
@@ -1363,9 +1387,9 @@ export async function* executeWithFailover(
       );
       pool.markRequestEnd(endpoint.id);
       // Set cooldown before waking waiters or emitting final activity for this key.
-      if (attemptError && attemptError.code !== "ABORTED" && !persistentReject &&
+      if (attemptError && attemptError.code !== "ABORTED" && !persistentReject && !effortReject &&
           !(ordinaryRequest && (attemptError.statusCode === 400 || attemptError.statusCode === 422)) &&
-          !(!hasCommittedOutput && !compatFallbackUsed.has(endpoint.id) && isCompatPayloadReject(attemptError))) {
+          !(!hasCommittedOutput && !compatFallbacks.has(endpoint.id) && isCompatPayloadReject(attemptError))) {
         pool.recordFailure(endpoint.id, {
           statusCode: attemptError.statusCode,
           code: attemptError.code,
@@ -1383,15 +1407,23 @@ export async function* executeWithFailover(
 
       // Negotiate only before output. Each change removes a rejected capability
       // while preserving the endpoint, account and configured ordinary effort.
-      if (persistentReject && callerSignal?.aborted) {
+      if ((persistentReject || effortReject) && callerSignal?.aborted) {
         const error = classifyThrownFailure(callerSignal.reason, callerSignal);
         telemetry.emit("route:error", { reqId, error: error.message, timestamp: pool.now() });
         yield { type: "error", error };
         return;
       }
-      if (persistentReject && !ordinaryRequest && !hasCommittedOutput && !hasEmittedToolCall) {
+      if (effortReject === "stop") {
+        telemetry.emit("route:error", { reqId, error: attemptError.message, timestamp: pool.now() });
+        yield { type: "error", error: { ...attemptError, retryable: false } };
+        return;
+      }
+      if ((effortReject || (persistentReject && !ordinaryRequest)) && !hasCommittedOutput && !hasEmittedToolCall) {
         let reason: string;
-        if (
+        if (effortReject) {
+          effortRetries.set(endpoint.id, effortReject);
+          reason = `compat_retry:reasoning_effort:${effortReject}`;
+        } else if (
           persistentReject === "background" && !usingClientClock && !omitBackgroundUsed.has(endpoint.id)
         ) {
           omitBackgroundUsed.add(endpoint.id);
@@ -1446,10 +1478,10 @@ export async function* executeWithFailover(
       if (
         !hasCommittedOutput &&
         persistentReject === null &&
-        !compatFallbackUsed.has(endpoint.id) &&
+        !compatFallbacks.has(endpoint.id) &&
         isCompatPayloadReject(attemptError)
       ) {
-        compatFallbackUsed.add(endpoint.id);
+        compatFallbacks.set(endpoint.id, preserveReasoningOnCompat(attemptError) ? "basic" : "full");
         telemetry.emit("route:hop", {
           reqId,
           fromNode: endpoint.id,

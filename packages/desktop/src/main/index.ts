@@ -281,6 +281,7 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
       dialect: ep.dialect,
       baseUrl: ep.baseUrl,
       model: ep.model,
+      ...(ep.reasoningEfforts ? { reasoningEfforts: ep.reasoningEfforts } : {}),
       ...(apiKey !== undefined ? { apiKey } : {}),
       ...(cleanPoolKeys.length > 0 ? { apiKeys: cleanPoolKeys } : {}),
       ...(ep.apiKeyEntries?.length ? { apiKeyEntries } : {}),
@@ -529,6 +530,8 @@ interface MainSessionRecord {
     readonly updatedAt: number;
   }[];
   remoteSessionId?: string;
+  pendingReasoning?: Promise<void>;
+  lastEnsureSessionError?: string;
   swarmResume?: { readonly remoteId: string; token?: string };
   stoppingTurn?: Promise<unknown>;
   swarmDispatch?: {
@@ -646,7 +649,6 @@ export class DesktopMainRuntime {
   private persistUsageTimer: ReturnType<typeof setTimeout> | null = null;
   private persistArtifactsTimer: ReturnType<typeof setTimeout> | null = null;
   private routerConfigured = false;
-  private lastEnsureSessionError: string | null = null;
   private periodicUpdateTimer: ReturnType<typeof setInterval> | null = null;
   private powerSaveBlockerId: number | null = null;
 
@@ -1054,11 +1056,23 @@ export class DesktopMainRuntime {
     const inflight = this.pendingRemoteSessions.get(rec.summary.id);
     if (inflight) return inflight;
 
+    delete rec.lastEnsureSessionError;
     const promise = this.ensureRemoteSessionInternal(rec).finally(() => {
       this.pendingRemoteSessions.delete(rec.summary.id);
     });
     this.pendingRemoteSessions.set(rec.summary.id, promise);
     return promise;
+  }
+
+  private async setRemoteReasoning(sessionId: string, reasoningEffort: ReasoningEffort, persistentReasoning: boolean): Promise<void> {
+    const ack = await this.sidecar.request<{
+      ok: boolean; sessionId?: string; reasoningEffort?: ReasoningEffort; persistentReasoning?: boolean;
+    }>("session.setReasoningEffort", { sessionId, reasoningEffort, persistentReasoning });
+    if (ack?.ok !== true || (ack.sessionId !== undefined && ack.sessionId !== sessionId) ||
+        (ack.reasoningEffort !== undefined && ack.reasoningEffort !== reasoningEffort) ||
+        (ack.persistentReasoning !== undefined && ack.persistentReasoning !== persistentReasoning)) {
+      throw new Error("The engine did not confirm the reasoning settings.");
+    }
   }
 
   private async ensureRemoteSessionInternal(rec: MainSessionRecord): Promise<string | undefined> {
@@ -1073,6 +1087,8 @@ export class DesktopMainRuntime {
     const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
     try {
       const savedFork = await legacyForkSelection(sessionFile, rec);
+      let reasoningEffort = rec.summary.reasoningEffort;
+      let persistentReasoning = Boolean(rec.summary.persistentReasoning);
       const created = await this.sidecar.request<{
         readonly sessionId: string;
         readonly model: string;
@@ -1089,8 +1105,8 @@ export class DesktopMainRuntime {
           group: rec.summary.groupId,
           swarmOwnerId: rec.summary.id,
           sessionFile,
-          reasoningEffort: rec.summary.reasoningEffort,
-          ...(rec.summary.persistentReasoning ? { persistentReasoning: true } : {}),
+          reasoningEffort,
+          persistentReasoning,
           ...(rec.summary.subagentModel ? { subagentModel: rec.summary.subagentModel } : {}),
           ...(rec.summary.swarmModel ? { swarmModel: rec.summary.swarmModel } : {}),
           defaultSubagentModel: fullSettings.routing.defaultSubagentModel ?? "",
@@ -1144,16 +1160,30 @@ export class DesktopMainRuntime {
           this.schedulePersistSessions();
         }
       }
-      // A pick can arrive during asynchronous session warm-up.
-      if (created.model !== rec.summary.groupId) {
-        await this.sidecar.request("router.setGroup", {
-          sessionId: created.sessionId, groupId: rec.summary.groupId,
-        });
+      // A pick can arrive during any warm-up RPC. Recheck after each await before
+      // publishing the remote ID, so neither the first prompt nor queue replay races it.
+      let groupId = created.model;
+      for (;;) {
+        if (groupId !== rec.summary.groupId) {
+          groupId = rec.summary.groupId;
+          await this.sidecar.request("router.setGroup", { sessionId: created.sessionId, groupId });
+          continue;
+        }
+        if (reasoningEffort === rec.summary.reasoningEffort &&
+            persistentReasoning === Boolean(rec.summary.persistentReasoning)) break;
+        reasoningEffort = rec.summary.reasoningEffort;
+        persistentReasoning = Boolean(rec.summary.persistentReasoning);
+        try {
+          await this.setRemoteReasoning(created.sessionId, reasoningEffort, persistentReasoning);
+        } catch (err) {
+          // The engine has registered this handle, but no desktop turn has used it yet.
+          await this.sidecar.request("session.dispose", { sessionId: created.sessionId }).catch(() => undefined);
+          throw err;
+        }
       }
       rec.remoteSessionId = created.sessionId;
       rec.peerMessaging = created.peerMessaging === true;
       if (rec.peerMessaging) this.emitEvent({ type: "peer:changed", payload: { sessionIds: [rec.summary.id] } });
-      this.lastEnsureSessionError = null;
       // Snapshot once. Submissions arriving during replay already have a remote session.
       const pending = [...new Map(rec.queuedTurns.map((turn) => [turn.id, turn])).values()];
       if (pending.length !== rec.queuedTurns.length) {
@@ -1179,7 +1209,7 @@ export class DesktopMainRuntime {
       }
       return created.sessionId;
     } catch (err) {
-      this.lastEnsureSessionError = err instanceof Error ? err.message : String(err);
+      rec.lastEnsureSessionError = err instanceof Error ? err.message : String(err);
       return undefined;
     }
   }
@@ -3840,6 +3870,7 @@ export class DesktopMainRuntime {
     ) => {
       requireInteractiveTurn(sessionId);
       const rec = this.getSessionOrThrow(sessionId);
+      while (rec.pendingReasoning) await rec.pendingReasoning;
       if (mode === "steer" && queueBlocked(rec)) {
         throw new Error(this.queueMessage("请先处理等待中的请求。", "Resolve the pending request first."));
       }
@@ -4549,6 +4580,7 @@ export class DesktopMainRuntime {
 
       "session.prompt": async ({ sessionId, prompt, attachments }, peer) => {
         const rec = this.getSessionOrThrow(sessionId);
+        while (rec.pendingReasoning) await rec.pendingReasoning;
         if (rec.swarmResume && !rec.swarmResume.token) throw new Error("Swarm is resuming.");
         const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
         if (peer && (!rec.remoteSessionId || !rec.peerMessaging || !routerState.hasLiveEndpoint ||
@@ -4604,7 +4636,7 @@ export class DesktopMainRuntime {
         rec.activeRunToken = assistantId;
         this.emitEvent({ type: "session:message", payload: { sessionId, message: assistantMsg } });
 
-        const failGoalStartup = (message: string) => {
+        const failTurnStartup = (message: string) => {
           if (rec.activeRunToken !== assistantId) return { ok: false, messageId: userMsg.id };
           delete rec.activeAssistantMsgId;
           delete rec.activeRunToken;
@@ -4640,7 +4672,7 @@ export class DesktopMainRuntime {
           }
         } catch (err) {
           if (!goalKind) throw err;
-          return failGoalStartup(err instanceof Error ? err.message : String(err));
+          return failTurnStartup(err instanceof Error ? err.message : String(err));
         }
 
         if (goalKind && rec.activeRunToken !== assistantId) {
@@ -5094,12 +5126,14 @@ export class DesktopMainRuntime {
               ? `本地对话引擎未就绪 [${sidecarStatus.state}]${detail}。请前往「设置 -> 运行环境」点击重启引擎，或更新到最新版本。`
               : `Local agent engine is not ready [${sidecarStatus.state}]${sidecarStatus.lastError ? `: ${sidecarStatus.lastError}` : ""}. Open Settings -> Runtime to restart the engine.`;
           } else {
-            const errDetail = this.lastEnsureSessionError ? `：${this.lastEnsureSessionError}` : "";
+            const errDetail = rec.lastEnsureSessionError ? `：${rec.lastEnsureSessionError}` : "";
             reply = preferZh
               ? `创建对话会话引擎失败${errDetail}。请检查「设置 -> 运行环境」状态并重试。`
-              : `Failed to initialize session engine${this.lastEnsureSessionError ? `: ${this.lastEnsureSessionError}` : ""}. Check Settings -> Runtime and retry.`;
+              : `Failed to initialize session engine${rec.lastEnsureSessionError ? `: ${rec.lastEnsureSessionError}` : ""}. Check Settings -> Runtime and retry.`;
           }
-          if (goalKind) return failGoalStartup(reply);
+          if (goalKind || (canRun && sidecarStatus.state === "ready" && rec.lastEnsureSessionError)) {
+            return failTurnStartup(reply);
+          }
           setTimeout(() => {
             delete rec.activeAssistantMsgId;
             const idx = rec.messages.findIndex((m) => m.id === assistantId);
@@ -5373,7 +5407,7 @@ export class DesktopMainRuntime {
         if (ready && (rec.remoteSessionId || fs.existsSync(sessionFile) || this.pendingRemoteSessions.has(sessionId))) {
           // A restored tab may not yet have opened its journal in the new sidecar.
           const remote = rec.remoteSessionId ?? await this.ensureRemoteSession(rec);
-          if (!remote) throw new Error(this.lastEnsureSessionError || "Could not open the conversation.");
+          if (!remote) throw new Error(rec.lastEnsureSessionError || "Could not open the conversation.");
           forked = await this.sidecar.request<ForkResult>("session.fork", { sessionId: remote, ...target });
           if (!forked || !Array.isArray(forked.branches)) throw new Error("The engine did not confirm the fork.");
         } else if (fs.existsSync(sessionFile)) {
@@ -5814,35 +5848,36 @@ export class DesktopMainRuntime {
         persistentReasoning,
       }) => {
         const rec = this.getSessionOrThrow(sessionId);
-        const nextPersistent =
-          persistentReasoning !== undefined
-            ? persistentReasoning
-            : Boolean(rec.summary.persistentReasoning);
-        rec.summary = {
-          ...rec.summary,
-          reasoningEffort,
-          persistentReasoning: nextPersistent,
-          updatedAt: Date.now(),
+        const apply = async () => {
+          const nextPersistent = persistentReasoning ?? Boolean(rec.summary.persistentReasoning);
+          const remote = rec.remoteSessionId;
+          if (remote && this.sidecar.getStatus().state === "ready") {
+            await this.setRemoteReasoning(remote, reasoningEffort, nextPersistent);
+            if (rec.remoteSessionId !== remote || this.sessions.get(sessionId) !== rec) {
+              throw new Error("The session changed while updating reasoning settings.");
+            }
+          }
+          rec.summary = { ...rec.summary, reasoningEffort, persistentReasoning: nextPersistent, updatedAt: Date.now() };
+          this.workspace.updateSettings({
+            appearance: {
+              ...this.workspace.getSettings().appearance,
+              defaultReasoningEffort: reasoningEffort,
+              defaultPersistentReasoning: nextPersistent,
+            },
+          });
+          this.schedulePersistSessions();
+          this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         };
-        this.workspace.updateSettings({
-          appearance: {
-            ...this.workspace.getSettings().appearance,
-            defaultReasoningEffort: reasoningEffort,
-            defaultPersistentReasoning: nextPersistent,
-          },
-        });
-        this.schedulePersistSessions();
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          await this.sidecar
-            .request("session.setReasoningEffort", {
-              sessionId: rec.remoteSessionId,
-              reasoningEffort,
-              persistentReasoning: nextPersistent,
-            })
-            .catch(() => undefined);
+        // Moving the slider can send a toggle then an effort-only change. Publish
+        // the entire chain immediately so a new turn waits for both acknowledgements.
+        const pending = rec.pendingReasoning ? rec.pendingReasoning.then(apply, apply) : apply();
+        rec.pendingReasoning = pending;
+        try {
+          await pending;
+          return rec.summary;
+        } finally {
+          if (rec.pendingReasoning === pending) delete rec.pendingReasoning;
         }
-        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
-        return rec.summary;
       },
 
       "session.setAgentModels": async ({

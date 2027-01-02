@@ -29,7 +29,7 @@ import {
   type ToolResultPart,
 } from "../ir.js";
 import type { SseEvent } from "../sse.js";
-import { inferModelCapabilities } from "../model-capabilities.js";
+import { resolveWireEffort } from "../model-capabilities.js";
 import { messagesWithToolResults } from "./tool-results.js";
 import {
   asArray,
@@ -669,15 +669,9 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
       if (useClientClock) {
         // Client-clock persistent mode: foreground streaming with reasoning effort,
         // developer deadline message, and client-side `clock_sleep` function tool.
-        const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "openai-responses");
-        const wireEffort =
-          req.reasoningEffort && req.reasoningEffort !== "none"
-            ? req.reasoningEffort === "max" || req.reasoningEffort === "xhigh"
-              ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
-              : req.reasoningEffort
-            : caps.openaiSupportsXHighEffort
-              ? "xhigh"
-              : "high";
+        const wireEffort = resolveWireEffort(
+          req.reasoningEffort && req.reasoningEffort !== "none" ? req.reasoningEffort : "max", ctx, "openai-responses",
+        );
         body.reasoning = {
           effort: wireEffort,
           summary: useCompatFallback ? "auto" : "detailed",
@@ -765,17 +759,13 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         }
       }
     } else if (req.reasoningEffort && req.reasoningEffort !== "none") {
-      const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "openai-responses");
-      const wireEffort =
-        req.reasoningEffort === "max" || req.reasoningEffort === "xhigh"
-          ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
-          : req.reasoningEffort;
-      body.reasoning = {
+      const wireEffort = resolveWireEffort(req.reasoningEffort, ctx, "openai-responses");
+      if (wireEffort) body.reasoning = {
         effort: wireEffort,
         summary: useCompatFallback ? "auto" : "detailed",
       };
     }
-    if (req.enablePromptCache !== false) {
+    if (!useCompatFallback && req.enablePromptCache !== false) {
       const explicitKey = req.promptCacheKey?.trim();
       if (explicitKey) {
         body.prompt_cache_key = explicitKey.slice(0, 64);

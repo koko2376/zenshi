@@ -1426,6 +1426,7 @@ export function SettingsView({
                   ...item,
                   health: "healthy" as const,
                   avgTtftMs: res.latencyMs,
+                  ...(matchedLimits?.reasoningEfforts ? { reasoningEfforts: matchedLimits.reasoningEfforts } : {}),
                   ...(matchedLimits?.contextWindow !== undefined
                     ? { contextWindow: matchedLimits.contextWindow }
                     : {}),
@@ -1545,6 +1546,7 @@ export function SettingsView({
               }
             : {}),
           ...(nextCtx !== undefined ? { contextWindow: nextCtx } : {}),
+          ...(matchesImported && lim?.reasoningEfforts ? { reasoningEfforts: lim.reasoningEfforts } : {}),
           ...(matchesImported && lim?.maxOutputTokens !== undefined
             ? { maxOutputTokens: lim.maxOutputTokens }
             : {}),
@@ -1592,6 +1594,7 @@ export function SettingsView({
         health: cleanKey || isLocal || nextEntries.length > 0 ? "healthy" : "disabled",
         quotaUsedPct: 0,
         ...(ctxVal !== undefined ? { contextWindow: ctxVal } : {}),
+        ...(lim?.reasoningEfforts ? { reasoningEfforts: lim.reasoningEfforts } : {}),
         ...(lim?.maxOutputTokens !== undefined ? { maxOutputTokens: lim.maxOutputTokens } : {}),
       });
     }
@@ -1667,6 +1670,7 @@ export function SettingsView({
                 health: "healthy" as const,
               }
             : {}),
+          ...(isTargetModel && matchedLim?.reasoningEfforts ? { reasoningEfforts: matchedLim.reasoningEfforts } : {}),
           ...(isTargetModel && ctxVal !== undefined ? { contextWindow: ctxVal } : {}),
         };
       });
@@ -1699,6 +1703,7 @@ export function SettingsView({
         health: cleanKey || isLocal || mergedPool.length > 0 ? "healthy" : "disabled",
         quotaUsedPct: 0,
         ...(ctxVal !== undefined ? { contextWindow: ctxVal } : {}),
+        ...(matchedLim?.reasoningEfforts ? { reasoningEfforts: matchedLim.reasoningEfforts } : {}),
         ...(matchedLim?.maxOutputTokens !== undefined
           ? { maxOutputTokens: matchedLim.maxOutputTokens }
           : {}),
@@ -3980,6 +3985,18 @@ export function SettingsView({
                       ...(grp.defaults.proxyUrl ? { proxyUrl: grp.defaults.proxyUrl } : {}),
                       ...(apiKeyToTest ? { apiKey: apiKeyToTest } : {}),
                     });
+                    if (res.ok && res.discoveredModelLimits) {
+                      const routing = latestSettingsRef.current.routing;
+                      let changed = false;
+                      const endpoints = routing.endpoints.map((ep) => {
+                        if (ep.dialect !== grp.dialect || normalizeProviderUrl(ep.baseUrl) !== normalizeProviderUrl(effectiveUrl)) return ep;
+                        const levels = res.discoveredModelLimits?.[resolveWireModel(ep)]?.reasoningEfforts;
+                        if (!levels || levels.join() === ep.reasoningEfforts?.join()) return ep;
+                        changed = true;
+                        return { ...ep, reasoningEfforts: levels };
+                      });
+                      if (changed) await commitRouting({ ...routing, endpoints });
+                    }
                     const remoteModels = res.discoveredModels ?? [];
                     const existingModelSet = new Set(grp.endpoints.map((e) => e.model));
                     const unimported = remoteModels.filter((m) => !existingModelSet.has(m));
@@ -4035,6 +4052,7 @@ export function SettingsView({
                       ...newModelAvailability(grp.endpoints),
                       health: grp.hasApiKey ? "healthy" : "disabled",
                       quotaUsedPct: 0,
+                      ...(lim?.reasoningEfforts ? { reasoningEfforts: lim.reasoningEfforts } : {}),
                       ...(lim?.contextWindow !== undefined
                         ? { contextWindow: lim.contextWindow }
                         : {}),

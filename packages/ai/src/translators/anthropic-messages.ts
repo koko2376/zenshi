@@ -29,6 +29,7 @@ import {
 } from "../ir.js";
 import {
   inferModelCapabilities,
+  resolveWireEffort,
 } from "../model-capabilities.js";
 import type { SseEvent } from "../sse.js";
 import {
@@ -329,20 +330,20 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
 
     const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "anthropic-messages");
     const encodedMessages = encodeAnthropicMessages(req, enableCache, remainingBreakpoints);
-    const effectiveEffort: ReasoningEffort | undefined = req.persistentReasoning
-      ? "max"
-      : req.reasoningEffort;
+    const effectiveEffort = resolveWireEffort(req.persistentReasoning ? "max" : req.reasoningEffort, ctx, "anthropic-messages");
+    const allowReasoning = !useCompatFallback || !!ctx.preserveReasoningOnCompat;
+    const useToggle = caps.openaiThinkingFormat === "deepseek" && allowReasoning && req.reasoningBudgetTokens === undefined;
     const useAdaptiveThinking =
-      !useCompatFallback &&
-      caps.anthropicAdaptiveThinking &&
+      allowReasoning &&
+      (caps.anthropicAdaptiveThinking || Boolean(ctx.reasoningEfforts)) &&
       req.reasoningBudgetTokens === undefined &&
       effectiveEffort !== undefined &&
       effectiveEffort !== "none";
-    const rawThinkingBudget = useAdaptiveThinking
+    const rawThinkingBudget = useAdaptiveThinking || useToggle
       ? undefined
       : reasoningEffortToBudgetTokens(effectiveEffort, req.reasoningBudgetTokens);
     const thinkingBudget =
-      !useCompatFallback && caps.anthropicSupportsThinking ? rawThinkingBudget : undefined;
+      allowReasoning && caps.anthropicSupportsThinking ? rawThinkingBudget : undefined;
     const thinkingActive = useAdaptiveThinking || thinkingBudget !== undefined;
 
     const betaFlags: string[] = [];
@@ -361,7 +362,7 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
     if (!useCompatFallback && thinkingActive && !existingBetaKey) {
       if (caps.anthropicInterleavedThinking) {
         betaFlags.push("interleaved-thinking-2025-05-14", "fine-grained-tool-streaming-2025-05-14");
-      } else if (useAdaptiveThinking) {
+      } else if (useAdaptiveThinking && !useToggle && !/(?:^|\/)minimax-/i.test(ctx.model)) {
         betaFlags.push("fine-grained-tool-streaming-2025-05-14");
       }
     }
@@ -402,11 +403,12 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
         body.tool_choice = { type: "tool", name: req.toolChoice.name };
       }
     }
-    if (useAdaptiveThinking && effectiveEffort) {
+    if (useToggle && effectiveEffort) {
+      body.thinking = { type: effectiveEffort === "none" ? "disabled" : "enabled" };
+      if (effectiveEffort !== "none") body.output_config = { effort: effectiveEffort };
+    } else if (useAdaptiveThinking && effectiveEffort) {
       body.thinking = { type: "adaptive", display: "summarized" };
-      const mappedEffort =
-        effectiveEffort === "xhigh" ? "max" : effectiveEffort;
-      body.output_config = { effort: mappedEffort };
+      body.output_config = { effort: effectiveEffort };
     } else if (thinkingBudget !== undefined) {
       body.thinking = { type: "enabled", budget_tokens: thinkingBudget };
     } else if (req.temperature !== undefined && caps.anthropicSupportsTemperature) {

@@ -4747,7 +4747,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                       setActiveSession((prev) =>
                         prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
                       );
-                    });
+                    })
+                    .catch((err: unknown) => showNotice(String(err)));
                 }}
                 onChangePersistentReasoning={(persistentReasoning: boolean) => {
                   const curEffort = activeSession?.summary.reasoningEffort ?? idleReasoningEffort;
@@ -4788,7 +4789,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                       setActiveSession((prev) =>
                         prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
                       );
-                    });
+                    })
+                    .catch((err: unknown) => showNotice(String(err)));
                 }}
                 onOpenRoutingSettings={() => handleOpenSettings("models-routing")}
                 onOpenUsageSettings={() => handleOpenSettings("usage")}

@@ -131,6 +131,8 @@ export interface ModelEndpoint {
   readonly model: string;
   /** Optional upstream wire model override or wildcard template (e.g. `"accounts/fireworks/models/*"`). */
   readonly wireModel?: string;
+  /** Fixed effort levels advertised by this model on this endpoint. */
+  readonly reasoningEfforts?: readonly ReasoningEffort[];
   readonly apiKey?: string;
   /** Optional multi-key rotation pool with independent per-key cooldown tracking. */
   readonly apiKeys?: readonly string[];

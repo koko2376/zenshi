@@ -25,6 +25,9 @@ export interface EndpointAuthContext {
   readonly apiKey?: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly model: string;
+  readonly reasoningEfforts?: readonly ReasoningEffort[];
+  /** A different optional field was rejected. Keep the selected effort during that retry. */
+  readonly preserveReasoningOnCompat?: boolean;
   readonly pricing?: ModelPricing;
 }
 

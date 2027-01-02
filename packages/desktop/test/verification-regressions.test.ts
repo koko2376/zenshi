@@ -189,9 +189,12 @@ describe("Desktop verification regressions: Swarm overview map, proxy-safe updat
               },
               {
                 id: "deepseek-v4.1-flash-1214",
+                supported_reasoning_levels: [{ effort: "max" }, { effort: "low" }, { effort: "high" }],
                 max_model_len: 262_144,
                 max_output_tokens: 32_768,
               },
+              { id: "custom-route", reasoning_efforts: [" HIGH ", "xhigh", "high", "invalid", null] },
+              { id: "unknown-route", supported_reasoning_efforts: [false, {}, "not-a-level"] },
             ],
           }),
         );
@@ -213,12 +216,15 @@ describe("Desktop verification regressions: Swarm overview map, proxy-safe updat
         model: "gpt-6.3a",
       });
       expect(probe.ok).toBe(true);
-      expect(probe.discoveredModels).toEqual(["gpt-6.3a", "deepseek-v4.1-flash-1214"]);
+      expect(probe.discoveredModels).toEqual(["gpt-6.3a", "deepseek-v4.1-flash-1214", "custom-route", "unknown-route"]);
+      expect(probe.discoveredModelLimits?.["custom-route"]).toEqual({ reasoningEfforts: ["high", "xhigh"] });
+      expect(probe.discoveredModelLimits?.["unknown-route"]?.reasoningEfforts).toBeUndefined();
       expect(probe.discoveredModelLimits?.["gpt-6.3a"]).toEqual({
         contextWindow: 768_000,
         maxOutputTokens: 96_000,
       });
       expect(probe.discoveredModelLimits?.["deepseek-v4.1-flash-1214"]).toEqual({
+        reasoningEfforts: ["low", "high", "max"],
         contextWindow: 262_144,
         maxOutputTokens: 32_768,
       });

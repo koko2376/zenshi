@@ -230,6 +230,7 @@ export interface ModelEndpointConfig extends ProviderConnectionSettings {
   readonly dialect: ProtocolDialect;
   readonly baseUrl: string;
   readonly model: string;
+  readonly reasoningEfforts?: readonly ReasoningEffort[];
   readonly apiKey?: string;
   readonly apiKeys?: readonly string[];
   readonly apiKeyEntries?: readonly ProviderKeyEntry[];
@@ -812,6 +813,7 @@ export interface VoiceTranscriptionResult {
 }
 
 export interface DiscoveredModelLimit {
+  readonly reasoningEfforts?: readonly ReasoningEffort[];
   readonly contextWindow?: number;
   readonly maxOutputTokens?: number;
 }

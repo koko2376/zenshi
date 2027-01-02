@@ -46,6 +46,7 @@ import {
   DesktopSettings,
   DetectedExternalEditor,
   DiscoveredModelLimit,
+  type ReasoningEffort,
   EffectiveProjectSettings,
   EndpointTestResult,
   ExtensionSourceSnapshot,
@@ -160,6 +161,19 @@ function stripLegacyPlaceholderEndpoints(
       Boolean(ep.apiKeyMasked && ep.apiKeyMasked.trim().length > 0);
     return hasRealKey;
   });
+}
+
+// Providers publish either strings or model-catalog descriptors such as { effort: "high" }.
+function discoveredReasoningEfforts(model: Record<string, unknown>): ReasoningEffort[] | undefined {
+  const raw = model["supported_reasoning_efforts"] ?? model["supported_reasoning_levels"] ??
+    model["reasoning_efforts"] ?? model["reasoningEfforts"];
+  if (!Array.isArray(raw)) return undefined;
+  const listed = new Set(raw.map((item: unknown) => {
+    const value = item && typeof item === "object" ? (item as Record<string, unknown>)["effort"] : item;
+    return typeof value === "string" ? value.trim().toLowerCase() : "";
+  }));
+  const levels = (["none", "low", "medium", "high", "xhigh", "max"] as const).filter((level) => listed.has(level));
+  return levels.length ? levels : undefined;
 }
 
 export function createDefaultRoutingConfig(): RoutingPoolConfig {
@@ -2823,8 +2837,11 @@ export class WorkspaceService {
                 cachedModelsDev[(cleanId.toLowerCase().split("/").pop() ?? "").trim()];
               const finalCtx = ctxWin ?? mdevFallback?.contextWindow;
               const finalOut = maxOut ?? mdevFallback?.maxOutputTokens;
-              if (finalCtx !== undefined || finalOut !== undefined) {
+              const reasoningEfforts = discoveredReasoningEfforts(rec) ??
+                (topProvider && discoveredReasoningEfforts(topProvider));
+              if (finalCtx !== undefined || finalOut !== undefined || reasoningEfforts) {
                 limitsMap[cleanId] = {
+                  ...(reasoningEfforts ? { reasoningEfforts } : {}),
                   ...(finalCtx !== undefined ? { contextWindow: finalCtx } : {}),
                   ...(finalOut !== undefined ? { maxOutputTokens: finalOut } : {}),
                 };

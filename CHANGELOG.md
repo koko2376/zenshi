@@ -30,6 +30,7 @@ Full release downloads and platform installers are published on [GitHub Releases
 - Resuming a paused swarm continues the interrupted coordinator and workers before their queued tasks. Completed work stays finished (#224).
 - Discarded swarms show all members offline. Pause is disabled when there is no active or queued work (#225).
 - If a shell closes its input pipe, the command reports the write failure and subsequent commands can use a fresh shell (#226).
+- Maximum reasoning uses the highest supported effort for the selected model and endpoint, including MiniMax M4 and DeepSeek V4.1. Changing models keeps the original selection (#227).
 
 ## [0.1.49] - 2027-01-02
 

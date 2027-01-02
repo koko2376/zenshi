@@ -28,7 +28,7 @@ export interface ResolvedModelCapabilities {
   readonly openaiThinkingFormat: OpenAiChatThinkingFormat;
   /** Whether `/v1/chat/completions` accepts `reasoning_effort`. */
   readonly openaiSupportsReasoningEffort: boolean;
-  /** Whether OpenAI Chat / Responses accepts `"xhigh"` wire effort when `ReasoningEffort === "max"` (GPT-5.2+, GPT-6.x+, GPT-7+). */
+  /** Whether the GPT generation accepts `xhigh`. Other models have their own wire vocabularies. */
   readonly openaiSupportsXHighEffort: boolean;
   /** Allowed DeepSeek V4 `reasoning_effort` values (`low` supported on Flash; Pro supports `high` | `max`). */
   readonly deepseekSupportsLowEffort: boolean;
@@ -523,7 +523,7 @@ export function inferModelCapabilities(
     (isGrokHost && !GROK_EFFORT_CAPABLE_RE.test(id)) ||
     isQwenHost ||
     isCloudflareGateway ||
-    isLocalEngineHost
+    (isLocalEngineHost && !/^minimax-m(?:4|3\.1-flash)(?:$|[-.:])/.test(bare) && !isKimiK3)
   ) {
     openaiThinkingFormat = "none";
   }
@@ -573,6 +573,59 @@ export function inferModelCapabilities(
   };
 }
 
+export const ACTIVE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+/** Preserve a supported request, otherwise use the closest lower tier (or the model's floor). */
+export function clampReasoningEffort(
+  effort: ReasoningEffort,
+  supported: readonly ReasoningEffort[],
+): ReasoningEffort | undefined {
+  if (effort === "none") return undefined;
+  const allowed = ACTIVE_EFFORTS.filter((level) => supported.includes(level));
+  const index = ACTIVE_EFFORTS.indexOf(effort);
+  return allowed.findLast((level) => ACTIVE_EFFORTS.indexOf(level) <= index) ?? allowed[0];
+}
+
+/** Apply limits to the concrete wire model on each attempt, never to the routing group or saved selection. */
+export function resolveWireEffort(
+  effort: ReasoningEffort | undefined,
+  endpoint: { model: string; baseUrl: string; reasoningEfforts?: readonly ReasoningEffort[] },
+  dialect: ProtocolDialect,
+): ReasoningEffort | undefined {
+  if (!effort || effort === "none") return effort;
+  const declared = endpoint.reasoningEfforts;
+  if (Array.isArray(declared)) return clampReasoningEffort(effort, declared);
+  const id = stripRoutingVariantSuffix(endpoint.model.trim().toLowerCase());
+  const model = id.split("/").pop() ?? id;
+  const top = effort === "max" || effort === "xhigh";
+  const basic = top ? "high" : effort;
+  if (dialect === "gemini" || /^gemini-/.test(model)) {
+    return top && /^gemini-(?:4-)?(?:neon|hydrogen|helium)(?:$|[-.:])/.test(model) ? "xhigh" : basic;
+  }
+  if (KNOWN_DEEPSEEK_V4_RE.test(id)) {
+    if (top && !/azure\.com|services\.ai\.azure/i.test(endpoint.baseUrl)) return "max";
+    return effort === "low" && /(?:^|-)flash(?:$|[-.:])/.test(model) ? "low" : "high";
+  }
+  if (/^(?:kimi-)?k3(?:$|[-.:])/.test(model)) return top ? "max" : effort === "medium" ? "high" : effort;
+  if (/^glm-5\.[23](?:$|[-.:])/.test(model)) return top ? "max" : model.startsWith("glm-5.2") ? "high" : effort;
+  if (/^minimax-m(?:4|3\.1-flash)(?:$|[-.:])/.test(model)) return effort;
+  if (dialect === "anthropic-messages" || /^claude-/.test(model)) {
+    const claude = extractClaudeModel(id);
+    if (effort === "xhigh" && !(claude && (claude.major >= 5 || (claude.major === 4 && claude.minor >= 7)))) return "max";
+    return effort;
+  }
+  if (!top) return effort;
+  const gpt = extractGptVersion(id);
+  if (gpt) {
+    if (/^gpt-(?:5\.6|6(?:\.\d+)?-(?:astra|sol|luna|terra))(?:$|[-.:])/.test(model)) return effort;
+    return gpt.major >= 6 || (gpt.major === 5 && gpt.minor >= 2) ? "xhigh" : "high";
+  }
+  if (/^grok-4\.[6-9](?:$|[-.:])/.test(model)) return "xhigh";
+  if (/^(?:o[1-9]|gpt-|grok-|kimi-k2|k2|glm-|qwen|moonshot-|deepseek-|minimax-m[12])/.test(model)) return "high";
+  // Custom OpenAI-compatible gateways can publish more levels than the original three.
+  return /^(?:https?:\/\/)?(?:[a-z]+\.)?api\.openai\.com(?:\/|$)/i.test(endpoint.baseUrl) ? "high" : effort;
+}
+
 /**
  * Fit `maxTokens` safely into `contextWindow` keeping a 15% (min `4096` token)
  * headroom buffer for upstream tokenizer overcounts (e.g. OpenRouter / LiteLLM / vLLM).
@@ -603,14 +656,15 @@ export function clampMaxTokensToContextWindow(
  */
 export function toGeminiThinkingLevel(
   effort: ReasoningEffort | undefined,
-): "LOW" | "MEDIUM" | "HIGH" | undefined {
+): "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | undefined {
   switch (effort) {
     case "low":
       return "LOW";
     case "medium":
       return "MEDIUM";
-    case "high":
     case "xhigh":
+      return "XHIGH";
+    case "high":
     case "max":
       return "HIGH";
     case "none":

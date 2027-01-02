@@ -31,6 +31,7 @@ import {
   inferModelCapabilities,
   resolveGemini25ThinkingBudget,
   toGeminiThinkingLevel,
+  resolveWireEffort,
 } from "../model-capabilities.js";
 import type { SseEvent } from "../sse.js";
 import { messagesWithToolResults } from "./tool-results.js";
@@ -360,7 +361,7 @@ export const geminiTranslator: ProtocolTranslator = {
         thinkingBudget: Math.floor(req.reasoningBudgetTokens),
       };
     } else if (caps.geminiThinkingMode === "level") {
-      const level = toGeminiThinkingLevel(effectiveEffort);
+      const level = toGeminiThinkingLevel(resolveWireEffort(effectiveEffort, ctx, "gemini"));
       if (level) {
         generationConfig.thinkingConfig = {
           includeThoughts: true,

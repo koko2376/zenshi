@@ -27,6 +27,7 @@ import {
 } from "../ir.js";
 import {
   inferModelCapabilities,
+  resolveWireEffort,
 } from "../model-capabilities.js";
 import type { SseEvent } from "../sse.js";
 import { messagesWithToolResults } from "./tool-results.js";
@@ -438,12 +439,11 @@ export const openaiChatTranslator: ProtocolTranslator = {
     if (req.maxOutputTokens !== undefined) {
       body[useCompatFallback ? "max_tokens" : caps.openaiMaxTokensField] = req.maxOutputTokens;
     }
-    const effectiveEffort: ReasoningEffort | undefined = req.persistentReasoning
-      ? "max"
-      : req.reasoningEffort;
+    const effectiveEffort = resolveWireEffort(req.persistentReasoning ? "max" : req.reasoningEffort, ctx, "openai-chat");
+    const allowReasoning = !useCompatFallback || !!ctx.preserveReasoningOnCompat;
     const hasActiveEffort = Boolean(effectiveEffort && effectiveEffort !== "none");
     const sendingReasoningEffort =
-      !useCompatFallback && hasActiveEffort && caps.openaiSupportsReasoningEffort;
+      allowReasoning && hasActiveEffort && (caps.openaiSupportsReasoningEffort || Boolean(ctx.reasoningEfforts));
     const isStrictReasoningOnlyTemp =
       hasActiveEffort && /(?:^|\/)(?:o1|o3|o4|gpt-[5-9])/i.test(ctx.model);
     if (
@@ -458,49 +458,34 @@ export const openaiChatTranslator: ProtocolTranslator = {
     if (req.stopSequences && req.stopSequences.length > 0) {
       body.stop = [...req.stopSequences];
     }
-    if (!useCompatFallback && caps.openaiThinkingFormat === "deepseek") {
+    if (allowReasoning && caps.openaiThinkingFormat === "deepseek") {
       if (hasActiveEffort && effectiveEffort) {
         body.thinking = { type: "enabled" };
-        const isAzure = /azure\.com|services\.ai\.azure/i.test(ctx.baseUrl);
-        if (effectiveEffort === "low" && caps.deepseekSupportsLowEffort) {
-          body.reasoning_effort = "low";
-        } else if (
-          (effectiveEffort === "max" || effectiveEffort === "xhigh") &&
-          !isAzure
-        ) {
+        body.reasoning_effort = effectiveEffort;
+      } else if (effectiveEffort === "none") {
+        body.thinking = { type: "disabled" };
+      }
+    } else if (allowReasoning && caps.openaiThinkingFormat === "zai") {
+      if (hasActiveEffort) {
+        body.thinking = { type: "enabled", clear_thinking: false };
+        if (ctx.reasoningEfforts || /(?:^|\/)glm-5\.[23](?:$|[-.:])/i.test(ctx.model)) {
           body.reasoning_effort = effectiveEffort;
-        } else {
-          body.reasoning_effort = "high";
         }
       } else if (effectiveEffort === "none") {
         body.thinking = { type: "disabled" };
       }
-    } else if (!useCompatFallback && caps.openaiThinkingFormat === "zai") {
-      if (hasActiveEffort) {
-        body.thinking = { type: "enabled", clear_thinking: false };
-      } else if (effectiveEffort === "none") {
-        body.thinking = { type: "disabled" };
-      }
-    } else if (!useCompatFallback && caps.openaiThinkingFormat === "qwen") {
+    } else if (allowReasoning && caps.openaiThinkingFormat === "qwen") {
       if (effectiveEffort !== undefined) {
         body.enable_thinking = hasActiveEffort;
       }
-    } else if (!useCompatFallback && caps.openaiThinkingFormat === "openrouter") {
+    } else if (allowReasoning && caps.openaiThinkingFormat === "openrouter") {
       if (hasActiveEffort && effectiveEffort) {
-        body.reasoning = {
-          effort:
-            effectiveEffort === "max" || effectiveEffort === "xhigh"
-              ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
-              : effectiveEffort,
-        };
+        body.reasoning = { effort: effectiveEffort };
       } else if (effectiveEffort === "none") {
         body.reasoning = { effort: "none" };
       }
     } else if (sendingReasoningEffort && effectiveEffort) {
-      body.reasoning_effort =
-        effectiveEffort === "max" || effectiveEffort === "xhigh"
-          ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
-          : effectiveEffort;
+      body.reasoning_effort = effectiveEffort;
     }
     const isStrictNoPromptCacheKeyHost =
       /(?:api\.mistral\.ai|api\.groq\.com|api\.together\.xyz|api\.fireworks\.ai|api\.perplexity\.ai|openrouter\.ai|api\.cohere\.ai)/i.test(
